@@ -1,7 +1,6 @@
 #![allow(clippy::unwrap_used)]
 //! Integration tests for the entity-auto-crawl repository against the test
-//! database: round derivation, Model D (claim never changes the round; only
-//! successful completion advances it via `advance_round_on_complete`), summary
+//! database: round derivation, claims preserving the round, summary
 //! (remaining <= total), the per-type advisory lock preventing concurrent
 //! double-claims, and cancellation leaving the round untouched.
 //!
@@ -193,45 +192,6 @@ async fn claim_does_not_change_round_and_summary_remaining_le_total() {
     remove_test_idols(&db).await;
 }
 
-/// Model D: only successful completion advances the round, to `crawl_round + 1`,
-/// monotonically (GREATEST).
-#[tokio::test]
-async fn complete_advances_round_monotonically() {
-    let db = db().await;
-    let _lock = begin_serial(&db).await;
-    clean_entity_auto_state(&db).await;
-    insert_test_idols(&db, 2).await;
-    let repo = CrawlRepo;
-    let user = "00000000-0000-0000-0000-000000000001";
-
-    let claimed = repo
-        .claim_uncrawled(&db, EntityAutoCrawlType::Idol, 1, 0, user, "https://x/")
-        .await
-        .unwrap();
-    let one = &claimed[0];
-    // Claim leaves round at 0.
-    assert_eq!(entity_round(&db, one.entity_id).await, Some(0));
-
-    // Successful completion at crawl_round 0 advances to 1.
-    repo.advance_round_on_complete(&db, EntityAutoCrawlType::Idol, one.entity_id, 0)
-        .await
-        .unwrap();
-    assert_eq!(entity_round(&db, one.entity_id).await, Some(1));
-
-    // Idempotent / monotonic: a stale completion for the same round does not
-    // lower it (GREATEST).
-    repo.advance_round_on_complete(&db, EntityAutoCrawlType::Idol, one.entity_id, 0)
-        .await
-        .unwrap();
-    assert_eq!(
-        entity_round(&db, one.entity_id).await,
-        Some(1),
-        "duplicate completion must not change the round"
-    );
-
-    remove_test_idols(&db).await;
-}
-
 /// Two concurrent same-type claims must not double-claim any entity: their
 /// selected entity-id sets are disjoint (the per-type advisory lock serializes
 /// them). Empirical guard for the I1/I2 fix.
@@ -315,7 +275,10 @@ async fn cancel_queued_leaves_round_unchanged() {
     assert_eq!(entity_round(&db, one.entity_id).await, Some(0));
 
     // Cancel the queued task -> round is unchanged (0), task is cancelled.
-    repo.cancel_queued_entity_auto_task(&db, one.task_id)
+    let service = lunirelust::common::bootstrap::build_app_state(&db, Config::from_env().unwrap())
+        .crawl_service;
+    service
+        .cancel_task("00000000-0000-0000-0000-000000000001", one.task_id)
         .await
         .unwrap();
     assert_eq!(

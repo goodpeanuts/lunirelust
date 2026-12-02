@@ -18,6 +18,7 @@ pub(crate) mod infra {
     pub mod impl_repository;
     pub mod impl_service;
     pub mod luneth_crawler;
+    pub(crate) mod task_store;
 }
 
 pub use infra::impl_repository::CrawlRepo;

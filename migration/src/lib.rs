@@ -24,6 +24,9 @@ mod m20260827_000001_add_record_detail_indexes;
 mod m20261114_000001_create_search_index_state;
 mod m20261114_000002_index_postgres_search;
 
+mod m20261202_000001_crawl_lifecycle;
+mod m20261202_000002_crawl_media;
+
 pub struct Migrator;
 
 #[async_trait::async_trait]
@@ -52,6 +55,8 @@ impl MigratorTrait for Migrator {
             Box::new(m20260827_000001_add_record_detail_indexes::Migration),
             Box::new(m20261114_000001_create_search_index_state::Migration),
             Box::new(m20261114_000002_index_postgres_search::Migration),
+            Box::new(m20261202_000001_crawl_lifecycle::Migration),
+            Box::new(m20261202_000002_crawl_media::Migration),
         ]
     }
 }

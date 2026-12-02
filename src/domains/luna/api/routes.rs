@@ -64,6 +64,7 @@ use super::handlers::{
     __path_patch_record,
     __path_patch_series,
     __path_patch_studio,
+    __path_record_media_inventory,
     __path_serve_idol_media_by_id,
     __path_serve_idol_media_by_name,
     __path_serve_media,
@@ -138,9 +139,10 @@ use super::handlers::{
     patch_record,
     patch_series,
     patch_studio,
+    // Media handlers
+    record_media_inventory,
     serve_idol_media_by_id,
     serve_idol_media_by_name,
-    // Media handlers
     serve_media,
     serve_media_with_number,
     // Interaction handlers (moved from user domain)
@@ -164,9 +166,9 @@ use crate::{
         luna::dto::{
             CreateDirectorDto, CreateGenreDto, CreateIdolDto, CreateLabelDto, CreateRecordDto,
             CreateSeriesDto, CreateStudioDto, DirectorDto, GenreDto, IdolDto, LabelDto,
-            MediaAccessDto, PaginatedResponse, RecordDto, RecordSlimDto, SeriesDto, StudioDto,
-            UpdateDirectorDto, UpdateGenreDto, UpdateIdolDto, UpdateLabelDto, UpdateRecordDto,
-            UpdateSeriesDto, UpdateStudioDto,
+            MediaAccessDto, MediaInventoryDto, PaginatedResponse, RecordDto, RecordSlimDto,
+            SeriesDto, StudioDto, UpdateDirectorDto, UpdateGenreDto, UpdateIdolDto, UpdateLabelDto,
+            UpdateRecordDto, UpdateSeriesDto, UpdateStudioDto,
         },
         user::dto::interaction_dto::{
             BatchStatusRequestDto, InteractionStatusDto, MarkViewedResponse, ToggleLikeResponse,
@@ -261,6 +263,7 @@ use crate::common::openapi::SecurityAddon;
         get_viewed_record_ids,
         get_idols_without_images,
         // media
+        record_media_inventory,
         serve_media,
         serve_idol_media_by_id,
         serve_idol_media_by_name,
@@ -276,7 +279,7 @@ use crate::common::openapi::SecurityAddon;
         SeriesDto, CreateSeriesDto, UpdateSeriesDto,
         IdolDto, CreateIdolDto, UpdateIdolDto,
         RecordDto, RecordSlimDto, CreateRecordDto, UpdateRecordDto,
-        MediaAccessDto,
+        MediaAccessDto, MediaInventoryDto, crate::common::dto::ApiResponse<MediaInventoryDto>,
         PaginatedResponse<RecordDto>,
         PaginatedResponse<RecordSlimDto>,
         PaginatedResponse<String>,
@@ -382,6 +385,7 @@ pub fn luna_routes() -> Router<AppState> {
         .route("/idol-records-count", get(get_idol_records_count))
         // Media routes
         .route("/media/{id}", get(serve_media))
+        .route("/media/{id}/inventory", get(record_media_inventory))
         .route("/media/{id}/{n}", get(serve_media_with_number))
         .route("/media/upload", post(upload_images))
         // Idol media routes

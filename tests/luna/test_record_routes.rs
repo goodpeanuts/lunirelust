@@ -328,3 +328,19 @@ async fn test_json_payload_formatting() {
     println!("Successfully demonstrated well-formatted JSON payload creation");
     println!("Sample JSON payload:\n{json_string}");
 }
+
+#[tokio::test]
+async fn record_media_inventory_requires_auth_and_reports_empty_record_folders() {
+    let uri = format!("/cards/media/SYNTHETIC-{}/inventory", uuid::Uuid::new_v4());
+    let anonymous = super::test_helpers::request(Method::GET, &uri).await;
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+    let response = request_with_auth(Method::GET, &uri).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: RestApiResponse<lunirelust::domains::luna::dto::MediaInventoryDto> =
+        deserialize_json_body(response.into_body())
+            .await
+            .expect("inventory envelope");
+    let inventory = body.0.data.expect("inventory payload");
+    assert!(!inventory.display);
+    assert!(inventory.slots.is_empty());
+}

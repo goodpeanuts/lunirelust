@@ -43,3 +43,46 @@ impl MediaAccessDto {
         }
     }
 }
+
+/// Accessible record images. Numbered slots retain their original source indices.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct MediaInventoryDto {
+    pub display: bool,
+    pub slots: Vec<u32>,
+}
+
+impl MediaInventoryDto {
+    pub(crate) fn count(&self) -> i32 {
+        i32::try_from(self.slots.len())
+            .unwrap_or(i32::MAX)
+            .saturating_add(i32::from(self.display))
+    }
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum RecordImageSlot {
+    Display,
+    Numbered(u32),
+}
+
+impl RecordImageSlot {
+    pub(crate) fn from_name(record_id: &str, name: &str) -> Option<Self> {
+        if name == record_id {
+            return Some(Self::Display);
+        }
+        let suffix = name.strip_prefix(record_id)?.strip_prefix('_')?;
+        let number: u32 = suffix.parse().ok()?;
+        (number.to_string() == suffix).then_some(Self::Numbered(number))
+    }
+
+    pub(crate) fn available(self, inventory: &MediaInventoryDto) -> bool {
+        match self {
+            Self::Display => inventory.display,
+            Self::Numbered(n) => inventory.slots.binary_search(&n).is_ok(),
+        }
+    }
+}
+
+pub(crate) fn valid_media_component(name: &str) -> bool {
+    !name.is_empty() && name != "." && !name.contains("..") && !name.contains(['/', '\\', '\0'])
+}

@@ -4,8 +4,11 @@ A Rust media-catalog API built with Axum, SeaORM, and PostgreSQL.
 
 The backend provides JWT authentication, user/device/file management, catalog records
 and related entities, likes and viewing history, search, and persistent crawl tasks
-with progress events. The integrated `luneth` crawler uses Node.js and Playwright;
-its browser starts when the crawl module is initialized.
+with progress events. A single worker claims queued tasks from PostgreSQL. Its
+Node.js and Playwright browser starts on the first operation that needs it or
+when explicitly initialized, and is released after two idle minutes. On restart,
+queued tasks resume, running tasks become interrupted, and pending cancellations
+finish. An explicit retry preserves the previous task and its results.
 
 Search uses PostgreSQL by default, including case-insensitive literal text matching,
 related names, filters, and stable pagination. No external search worker or per-write

@@ -1,6 +1,8 @@
-use crate::common::dto::RestApiResponse;
+use crate::common::dto::{ApiResponse, RestApiResponse};
 use crate::common::{app_state::AppState, error::AppError};
-use crate::domains::luna::dto::{ImageData, MediaAccessDto, MediaType, UploadImageDto};
+use crate::domains::luna::dto::{
+    ImageData, MediaAccessDto, MediaInventoryDto, MediaType, UploadImageDto,
+};
 use axum::extract::Multipart;
 use axum::response::IntoResponse;
 use axum::{
@@ -55,6 +57,29 @@ pub async fn serve_media(
         .file_service()
         .serve_media_file(media_dto)
         .await
+}
+
+/// Lists the display image and numbered slots available through the media endpoint.
+#[utoipa::path(
+    get,
+    path = "/cards/media/{id}/inventory",
+    params(MediaPathParams),
+    responses(
+        (status = 200, description = "Available record images", body = ApiResponse<MediaInventoryDto>),
+        (status = 401, description = "Authentication required")
+    ),
+    tag = "Media"
+)]
+pub async fn record_media_inventory(
+    State(state): State<AppState>,
+    Path(params): Path<MediaPathParams>,
+) -> Result<impl IntoResponse, AppError> {
+    let inventory = state
+        .luna_service
+        .file_service()
+        .record_media_inventory(&params.id)
+        .await?;
+    Ok(RestApiResponse::success(inventory))
 }
 
 /// Alternative endpoint that accepts `n` as a path parameter

@@ -13,9 +13,12 @@ shared test lock; no background service is installed. Development hot reload use
 `cargo-watch` when installed;
 otherwise the same command runs the backend with `cargo run`. Tests require
 `cargo-nextest` and Node.js 22 with npm (the same Node major version as the
-[Dockerfile](Dockerfile)). The crawler startup regression requires Node even though
-it does not launch a browser; actual crawling also needs the browser dependencies
-used by `luneth`. Some Git dependencies and the submodule require repository access.
+[Dockerfile](Dockerfile)). The regular crawler tests use the isolated PostgreSQL database and synthetic inputs.
+The additional Chromium cancellation test uses a local HTTP fixture and needs
+the Playwright browser installed for the version in the Dockerfile. Run it
+with `just test-db`, then
+`./scripts/env-run.sh .env.test cargo test --lib chromium_cancels_a_stalled_local_request -- --ignored`,
+and release the test stack with `just test-db-down`. Some Git dependencies and the submodule require repository access.
 
 ```bash
 cargo install --locked just cargo-watch cargo-nextest

@@ -14,11 +14,11 @@ use crate::domains::crawl::dto::task_dto::{
 use super::handlers::{
     __path_cancel_task, __path_crawler_health, __path_get_entity_progress_summary,
     __path_get_task_detail, __path_initialize_crawler, __path_list_entity_progress,
-    __path_list_tasks, __path_start_auto, __path_start_batch, __path_start_entity_auto_crawl,
-    __path_start_idol, __path_start_update, __path_stream_task, cancel_task, crawler_health,
-    get_entity_progress_summary, get_task_detail, initialize_crawler, list_entity_progress,
-    list_tasks, start_auto, start_batch, start_entity_auto_crawl, start_idol, start_update,
-    stream_task,
+    __path_list_tasks, __path_retry_task, __path_start_auto, __path_start_batch,
+    __path_start_entity_auto_crawl, __path_start_idol, __path_start_update, __path_stream_task,
+    cancel_task, crawler_health, get_entity_progress_summary, get_task_detail, initialize_crawler,
+    list_entity_progress, list_tasks, retry_task, start_auto, start_batch, start_entity_auto_crawl,
+    start_idol, start_update, stream_task,
 };
 
 pub fn crawl_routes() -> Router<AppState> {
@@ -35,6 +35,7 @@ pub fn crawl_routes() -> Router<AppState> {
         .route("/tasks", get(list_tasks))
         .route("/tasks/{id}", get(get_task_detail))
         .route("/tasks/{id}/cancel", post(cancel_task))
+        .route("/tasks/{id}/retry", post(retry_task))
         .route("/tasks/{id}/stream", get(stream_task))
 }
 
@@ -43,7 +44,7 @@ pub fn crawl_routes() -> Router<AppState> {
     paths(
         start_batch, start_auto, start_update, start_idol, start_entity_auto_crawl,
         list_entity_progress, get_entity_progress_summary, initialize_crawler, crawler_health,
-        list_tasks, get_task_detail, cancel_task, stream_task
+        list_tasks, get_task_detail, cancel_task, retry_task, stream_task
     ),
     components(schemas(
         StartBatchRequest, StartAutoRequest, StartUpdateRequest, StartIdolRequest,

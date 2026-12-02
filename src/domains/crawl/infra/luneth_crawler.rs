@@ -1,74 +1,133 @@
-use std::cell::RefCell;
-use std::rc::Rc;
+use super::crawler::{BrowserState, CrawlTaskManager};
+use std::cell::{Cell, RefCell};
+use std::sync::Arc;
+use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 
 use async_trait::async_trait;
 use luneth::common::ImageData;
-use luneth::crawl::{CrawlConfig, CrawlError, CrawlInput, WebCrawler};
+use luneth::crawl::{CrawlConfig, CrawlError, CrawlInput, RecordImageSource, WebCrawler};
 use luneth::record::{RecordPiece, Recorder};
 
 use crate::domains::crawl::domain::service::CrawlerTrait;
 
-/// Production crawler wrapping luneth's `WebCrawler`.
-/// Uses Rc/RefCell since it runs exclusively on the single crawl-runner thread.
+/// One browser session, used exclusively by its local worker thread.
 pub struct LunethCrawler {
-    inner: Rc<RefCell<Option<WebCrawler>>>,
-    started: Rc<RefCell<bool>>,
-    config: Rc<RefCell<CrawlConfig>>,
+    inner: RefCell<Option<WebCrawler>>,
+    started: Cell<bool>,
+    manager: Option<Arc<Mutex<CrawlTaskManager>>>,
+    start_error: RefCell<Option<String>>,
+    config: RefCell<CrawlConfig>,
+    token: RefCell<CancellationToken>,
 }
 
 impl LunethCrawler {
     pub fn new(crawler: WebCrawler) -> Self {
         Self {
-            inner: Rc::new(RefCell::new(Some(crawler))),
-            started: Rc::new(RefCell::new(false)),
-            config: Rc::new(RefCell::new(CrawlConfig::default())),
+            inner: RefCell::new(Some(crawler)),
+            started: Cell::new(false),
+            manager: None,
+            start_error: RefCell::default(),
+            config: RefCell::new(CrawlConfig::default()),
+            token: RefCell::new(CancellationToken::new()),
         }
     }
 
-    pub fn new_noop() -> Self {
+    pub(super) fn with_manager(crawler: WebCrawler, manager: Arc<Mutex<CrawlTaskManager>>) -> Self {
         Self {
-            inner: Rc::new(RefCell::new(None)),
-            started: Rc::new(RefCell::new(false)),
-            config: Rc::new(RefCell::new(CrawlConfig::default())),
+            manager: Some(manager),
+            ..Self::new(crawler)
         }
+    }
+    pub(super) fn take_start_error(&self) -> Option<String> {
+        self.start_error.take()
+    }
+    pub(super) fn bind_task(&self, token: CancellationToken) {
+        self.token.replace(token);
+    }
+    pub(crate) fn cancellation_token(&self) -> CancellationToken {
+        self.token.borrow().clone()
+    }
+    pub(super) fn is_started(&self) -> bool {
+        self.started.get()
+    }
+    pub(super) fn is_ready(&self) -> bool {
+        self.inner
+            .borrow()
+            .as_ref()
+            .is_some_and(WebCrawler::browser_is_ready)
+    }
+    pub(super) fn browser_state(&self) -> BrowserState {
+        if self.is_ready() {
+            BrowserState::Ready
+        } else if self.is_started() {
+            BrowserState::Unavailable
+        } else {
+            BrowserState::Cold
+        }
+    }
+    pub(super) async fn close(&self) -> Result<(), CrawlError> {
+        let previous = self.inner.borrow_mut().take();
+        self.started.set(false);
+        if let Some(mut crawler) = previous {
+            crawler.shutdown().await?;
+        }
+        self.inner
+            .replace(Some(WebCrawler::with_config(self.config.borrow().clone())?));
+        Ok(())
     }
 
     pub async fn ensure_started(&self) -> Result<(), CrawlError> {
-        if *self.started.borrow() {
+        let token = self.cancellation_token();
+        if token.is_cancelled() {
+            return Err(CrawlError::Cancelled);
+        }
+        if self.is_ready() {
+            if let Some(manager) = &self.manager {
+                manager.lock().await.finish_warmup(&Ok(()));
+            }
             return Ok(());
         }
-        let config_for_retry = self.config.borrow().clone();
-        let crawler = self.inner.borrow_mut().take();
-        if let Some(crawler) = crawler {
-            match crawler.start().await {
-                Ok(started) => {
-                    *self.inner.borrow_mut() = Some(started);
-                    *self.started.borrow_mut() = true;
-                }
-                Err(e) => {
-                    match WebCrawler::with_config(config_for_retry) {
-                        Ok(retryable) => {
-                            *self.inner.borrow_mut() = Some(retryable);
-                        }
-                        Err(rebuild_err) => {
-                            tracing::error!(
-                                "Crawler start failed and retry state rebuild failed: \
-                                 start_error={e}; rebuild_error={rebuild_err}"
-                            );
-                        }
-                    }
-                    tracing::error!(
-                        "Crawler start failed, crawler instance restored for retry: {e}"
-                    );
-                    return Err(e);
+        if let Some(manager) = &self.manager {
+            manager.lock().await.browser_state(BrowserState::Starting);
+        }
+        let result = self.start_session(&token).await;
+        if let Some(manager) = &self.manager {
+            if let Err(ref error) = result {
+                if !token.is_cancelled() {
+                    self.start_error.replace(Some(error.to_string()));
+                    token.cancel();
                 }
             }
-        } else {
-            return Err(CrawlError::RecordError(
-                "Crawler not initialized".to_owned(),
-            ));
+            manager
+                .lock()
+                .await
+                .finish_warmup(&result.as_ref().copied().map_err(ToString::to_string));
         }
-        Ok(())
+        result
+    }
+
+    async fn start_session(&self, token: &CancellationToken) -> Result<(), CrawlError> {
+        if self.is_started() {
+            self.close().await?;
+        }
+        let crawler = self.inner.borrow_mut().take();
+        let crawler = match crawler {
+            Some(crawler) => crawler,
+            None => WebCrawler::with_config(self.config.borrow().clone())?,
+        };
+        match crawler.start_cancel(token).await {
+            Ok(ready) => {
+                self.inner.replace(Some(ready));
+                self.started.set(true);
+                Ok(())
+            }
+            Err(error) => {
+                self.inner
+                    .replace(Some(WebCrawler::with_config(self.config.borrow().clone())?));
+                Err(error)
+            }
+        }
     }
 }
 
@@ -94,20 +153,43 @@ impl CrawlerTrait for LunethCrawler {
         let crawler = guard
             .as_mut()
             .ok_or_else(|| CrawlError::RecordError("Crawler not initialized".to_owned()))?;
-        crawler.crawl_page(url).await
+        crawler
+            .crawl_page_cancel(url, &self.cancellation_token())
+            .await
     }
 
     #[expect(clippy::await_holding_refcell_ref)]
-    async fn crawl_recorder_with_imgs(
-        &self,
-        input: CrawlInput,
-    ) -> Result<(Recorder, std::sync::Arc<Vec<ImageData>>), CrawlError> {
+    async fn crawl_recorder(&self, input: CrawlInput) -> Result<Recorder, CrawlError> {
         self.ensure_started().await?;
         let mut guard = self.inner.borrow_mut();
         let crawler = guard
             .as_mut()
             .ok_or_else(|| CrawlError::RecordError("Crawler not initialized".to_owned()))?;
-        crawler.crawl_recorder_with_imgs(input).await
+        crawler
+            .crawl_recorder_cancel(input, &self.cancellation_token())
+            .await
+    }
+
+    fn record_image_sources(&self, recorder: &Recorder) -> Vec<RecordImageSource> {
+        self.inner
+            .borrow()
+            .as_ref()
+            .map(|crawler| crawler.record_image_sources(recorder))
+            .unwrap_or_default()
+    }
+
+    #[expect(clippy::await_holding_refcell_ref)]
+    async fn fetch_record_image(
+        &self,
+        source: &RecordImageSource,
+    ) -> Result<ImageData, CrawlError> {
+        let guard = self.inner.borrow();
+        let crawler = guard
+            .as_ref()
+            .ok_or_else(|| CrawlError::RecordError("Crawler not initialized".to_owned()))?;
+        crawler
+            .fetch_record_image(source, &self.cancellation_token())
+            .await
     }
 
     #[expect(clippy::await_holding_refcell_ref)]
@@ -129,7 +211,9 @@ impl CrawlerTrait for LunethCrawler {
         let crawler = guard
             .as_mut()
             .ok_or_else(|| CrawlError::RecordError("Crawler not initialized".to_owned()))?;
-        crawler.crawl_idol_image(&full_url).await
+        crawler
+            .crawl_idol_image_cancel(&full_url, &self.cancellation_token())
+            .await
     }
 }
 

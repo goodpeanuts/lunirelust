@@ -59,7 +59,7 @@ tracing-opentelemetry = { version = "0.31.0", optional = true }
 meilisearch-sdk = "0.32"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 md5 = "0.7.0"
-luneth = { git = "https://github.com/goodpeanuts/luneth.git", rev = "472f90928d333d8632a98f91fb776f7fdf904e48", default-features = false, features = ["playwright"] }
+luneth = { git = "https://github.com/goodpeanuts/luneth.git", rev = "bd4f41926b6a13b3869316523c31bc2997ac92e7", default-features = false, features = ["playwright"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 futures = "0.3"
 async-stream = "0.3"

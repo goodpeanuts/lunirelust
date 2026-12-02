@@ -4,6 +4,7 @@
 
 pub mod crawl_code_result;
 pub mod crawl_entity_progress;
+pub mod crawl_media_manifest;
 pub mod crawl_page_result;
 pub mod crawl_task;
 pub mod devices;
