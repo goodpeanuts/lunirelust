@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use chrono::Utc;
 use luneth::common::ImageData;
-use luneth::crawl::{CrawlError, CrawlInput};
+use luneth::crawl::{CrawlError, CrawlInput, RecordImageSource};
 use luneth::record::{RecordPiece, Recorder};
 use regex::Regex;
 use sea_orm::{DatabaseConnection, DbErr};
@@ -39,36 +39,9 @@ struct RecordedCodeResult {
     error_message: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RecordedFinalize {
-    task_id: i64,
-    status: String,
-    error_message: Option<String>,
-}
-
+#[derive(Default)]
 struct RecordingCrawlTaskRepo {
     created_code_results: Arc<Mutex<Vec<RecordedCodeResult>>>,
-    finalized: Arc<Mutex<Vec<RecordedFinalize>>>,
-}
-
-impl RecordingCrawlTaskRepo {
-    #[expect(clippy::type_complexity)]
-    fn new() -> (
-        Self,
-        Arc<Mutex<Vec<RecordedCodeResult>>>,
-        Arc<Mutex<Vec<RecordedFinalize>>>,
-    ) {
-        let created_code_results = Arc::new(Mutex::new(Vec::new()));
-        let finalized = Arc::new(Mutex::new(Vec::new()));
-        (
-            Self {
-                created_code_results: Arc::clone(&created_code_results),
-                finalized: Arc::clone(&finalized),
-            },
-            created_code_results,
-            finalized,
-        )
-    }
 }
 
 #[async_trait]
@@ -88,55 +61,12 @@ impl CrawlTaskRepository for RecordingCrawlTaskRepo {
         unreachable!("unused in test")
     }
 
-    async fn update_task_status(
+    async fn set_task_total(
         &self,
         _db: &DatabaseConnection,
         _task_id: i64,
-        _status: &TaskStatus,
-        _error_message: Option<&str>,
-    ) -> Result<(), DbErr> {
-        unreachable!("unused in test")
-    }
-
-    async fn update_task_started(
-        &self,
-        _db: &DatabaseConnection,
-        _task_id: i64,
-    ) -> Result<(), DbErr> {
-        Ok(())
-    }
-
-    async fn update_task_counts(
-        &self,
-        _db: &DatabaseConnection,
-        _task_id: i64,
-        _success_count: i32,
-        _fail_count: i32,
-        _skip_count: i32,
         _total_codes: i32,
     ) -> Result<(), DbErr> {
-        Ok(())
-    }
-
-    async fn complete_task(
-        &self,
-        _db: &DatabaseConnection,
-        task_id: i64,
-        status: &TaskStatus,
-        _success_count: i32,
-        _fail_count: i32,
-        _skip_count: i32,
-        _total_codes: i32,
-        error_message: Option<&str>,
-    ) -> Result<(), DbErr> {
-        self.finalized
-            .lock()
-            .expect("finalized lock poisoned")
-            .push(RecordedFinalize {
-                task_id,
-                status: status.as_str().to_owned(),
-                error_message: error_message.map(ToOwned::to_owned),
-            });
         Ok(())
     }
 
@@ -145,7 +75,7 @@ impl CrawlTaskRepository for RecordingCrawlTaskRepo {
         _db: &DatabaseConnection,
         _task_id: i64,
     ) -> Result<Option<CrawlTask>, DbErr> {
-        unreachable!("unused in test")
+        Ok(None)
     }
 
     async fn list_tasks(
@@ -194,14 +124,6 @@ impl CrawlTaskRepository for RecordingCrawlTaskRepo {
         })
     }
 
-    async fn list_code_results(
-        &self,
-        _db: &DatabaseConnection,
-        _task_id: i64,
-    ) -> Result<Vec<CrawlCodeResult>, DbErr> {
-        unreachable!("unused in test")
-    }
-
     async fn create_page_result(
         &self,
         _db: &DatabaseConnection,
@@ -234,44 +156,11 @@ impl CrawlTaskRepository for RecordingCrawlTaskRepo {
         Ok(())
     }
 
-    async fn list_page_results(
-        &self,
-        _db: &DatabaseConnection,
-        _task_id: i64,
-    ) -> Result<Vec<CrawlPageResult>, DbErr> {
-        Ok(vec![])
-    }
-
-    async fn find_tasks_by_status(
-        &self,
-        _db: &DatabaseConnection,
-        _statuses: &[TaskStatus],
-    ) -> Result<Vec<CrawlTask>, DbErr> {
-        unreachable!("unused in test")
-    }
-
-    async fn fail_processing_page_results(
-        &self,
-        _db: &DatabaseConnection,
-        _task_id: i64,
-        _error_message: &str,
-    ) -> Result<(), DbErr> {
-        Ok(())
-    }
-
     async fn get_task_detail(
         &self,
         _db: &DatabaseConnection,
         _task_id: i64,
     ) -> Result<Option<CrawlTaskDetail>, DbErr> {
-        unreachable!("unused in test")
-    }
-
-    async fn count_code_results_by_status(
-        &self,
-        _db: &DatabaseConnection,
-        _task_id: i64,
-    ) -> Result<(i32, i32, i32), DbErr> {
         unreachable!("unused in test")
     }
 }
@@ -344,30 +233,6 @@ impl EntityProgressRepository for NoopEntityProgressRepo {
         _current_round: i64,
     ) -> Result<u64, DbErr> {
         Ok(0)
-    }
-    async fn advance_round_on_complete(
-        &self,
-        _db: &DatabaseConnection,
-        _entity_type: EntityAutoCrawlType,
-        _entity_id: i64,
-        _crawl_round: i64,
-    ) -> Result<(), DbErr> {
-        Ok(())
-    }
-    async fn cancel_queued_entity_auto_task(
-        &self,
-        _db: &DatabaseConnection,
-        _task_id: i64,
-    ) -> Result<(), DbErr> {
-        Ok(())
-    }
-    async fn touch_on_finalize(
-        &self,
-        _db: &DatabaseConnection,
-        _entity_type: EntityAutoCrawlType,
-        _entity_id: i64,
-    ) -> Result<(), DbErr> {
-        Ok(())
     }
     async fn progress_summary(
         &self,
@@ -531,22 +396,19 @@ impl crate::domains::luna::RecordRepository for MockRecordRepo {
     }
 }
 
-#[expect(clippy::type_complexity)]
 fn test_service(
-    repo: RecordingCrawlTaskRepo,
     record_repo: Arc<dyn crate::domains::luna::RecordRepository + Send + Sync>,
 ) -> (
     CrawlService,
     tokio::sync::broadcast::Receiver<SseEvent>,
     Arc<Mutex<Vec<RecordedCodeResult>>>,
-    Arc<Mutex<Vec<RecordedFinalize>>>,
 ) {
     let (tx, rx) = tokio::sync::broadcast::channel(32);
     let manager = Arc::new(tokio::sync::Mutex::new(CrawlTaskManager::new(tx)));
     let db = DatabaseConnection::default();
     let config = test_config();
+    let repo = RecordingCrawlTaskRepo::default();
     let created_code_results = Arc::clone(&repo.created_code_results);
-    let finalized = Arc::clone(&repo.finalized);
     let service = CrawlService::new(
         db,
         config.clone(),
@@ -557,7 +419,7 @@ fn test_service(
         Arc::new(FileService::new(config)),
         manager,
     );
-    (service, rx, created_code_results, finalized)
+    (service, rx, created_code_results)
 }
 
 fn drain_events(rx: &mut tokio::sync::broadcast::Receiver<SseEvent>) -> Vec<SseEvent> {
@@ -570,8 +432,7 @@ fn drain_events(rx: &mut tokio::sync::broadcast::Receiver<SseEvent>) -> Vec<SseE
 
 #[tokio::test]
 async fn persist_code_result_and_emit_progress_records_and_broadcasts_failed_code() {
-    let (repo, _, _) = RecordingCrawlTaskRepo::new();
-    let (service, mut rx, created_code_results, _) = test_service(repo, Arc::new(RecordRepo));
+    let (service, mut rx, created_code_results) = test_service(Arc::new(RecordRepo));
 
     service
         .persist_code_result_and_emit_progress(
@@ -583,7 +444,8 @@ async fn persist_code_result_and_emit_progress_records_and_broadcasts_failed_cod
             0,
             Some("crawler failed"),
         )
-        .await;
+        .await
+        .expect("persist failed code");
 
     let created_code_results = created_code_results
         .lock()
@@ -628,6 +490,34 @@ enum PageOutcome {
     OtherError(String),
 }
 
+#[tokio::test]
+async fn repeated_listing_codes_share_an_attempt_and_stalled_pages_stop() {
+    let crawler = ScriptedCrawler::new(vec![
+        PageOutcome::Records(vec![piece("AAA"), piece("aaa")]),
+        PageOutcome::Records(vec![piece("AAA")]),
+        PageOutcome::Records(vec![piece("AAA")]),
+        PageOutcome::Records(vec![piece("AAA")]),
+        PageOutcome::Records(vec![piece("UNREACHED")]),
+    ]);
+    let (service, _rx, results) = test_service(Arc::new(MockRecordRepo));
+    let outcome = service
+        .execute_entity_auto_crawl_task(
+            7,
+            entity_input(),
+            "u".to_owned(),
+            &crawler,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("listing");
+    assert_eq!(outcome.total, 1);
+    assert_eq!(
+        outcome.error.as_deref(),
+        Some("Three consecutive pages contained no new records")
+    );
+    assert_eq!(results.lock().expect("record results").len(), 1);
+}
+
 /// Mock crawler that replays a scripted sequence of page outcomes. Each
 /// `crawl_page` call pops the next outcome; once exhausted it returns 404
 /// (treats the listing as ended).
@@ -664,13 +554,19 @@ impl CrawlerTrait for ScriptedCrawler {
         }
     }
 
-    async fn crawl_recorder_with_imgs(
+    async fn crawl_recorder(&self, _input: CrawlInput) -> Result<Recorder, CrawlError> {
+        unreachable!("record lookup fails before the metadata request")
+    }
+
+    fn record_image_sources(&self, _recorder: &Recorder) -> Vec<RecordImageSource> {
+        unreachable!("record lookup fails before collecting image sources")
+    }
+
+    async fn fetch_record_image(
         &self,
-        _input: CrawlInput,
-    ) -> Result<(Recorder, Arc<Vec<ImageData>>), CrawlError> {
-        // process_single_code calls record_repo.find_by_id first (dummy DB ->
-        // Err), so each record resolves to Failed before this is reached.
-        unreachable!("crawl_recorder_with_imgs not reached in executor tests")
+        _source: &RecordImageSource,
+    ) -> Result<ImageData, CrawlError> {
+        unreachable!("record lookup fails before downloading images")
     }
 
     async fn crawl_idol_image(&self, _link: &str) -> Result<ImageData, CrawlError> {
@@ -690,6 +586,7 @@ fn piece(code: &str) -> RecordPiece {
 
 fn entity_input() -> EntityAutoCrawlTaskInput {
     EntityAutoCrawlTaskInput {
+        retry_codes: None,
         entity_type: EntityAutoCrawlType::Idol,
         entity_id: 1,
         entity_name: "test".to_owned(),
@@ -700,39 +597,28 @@ fn entity_input() -> EntityAutoCrawlTaskInput {
     }
 }
 
-/// Run the executor with a scripted crawler and return the recorded
-/// `complete_task` call(s).
 async fn run_entity_auto(
     crawler: &ScriptedCrawler,
     cancel: CancellationToken,
-) -> Vec<RecordedFinalize> {
-    let (repo, _, finalized) = RecordingCrawlTaskRepo::new();
-    let (service, _rx, _, _) = test_service(repo, Arc::new(MockRecordRepo));
+) -> super::TaskOutcome {
+    let (service, _rx, _) = test_service(Arc::new(MockRecordRepo));
     service
         .execute_entity_auto_crawl_task(7, entity_input(), "u".to_owned(), crawler, cancel)
-        .await;
-    let recorded = finalized.lock().expect("finalized lock poisoned").clone();
-    recorded
-}
-
-fn assert_single_finalize(recorded: &[RecordedFinalize]) -> &RecordedFinalize {
-    assert_eq!(recorded.len(), 1, "expected exactly one complete_task call");
-    &recorded[0]
+        .await
+        .expect("page traversal")
 }
 
 #[tokio::test]
-async fn entity_auto_clean_run_then_404_is_completed() {
-    // Two content pages then a 404 -> Completed, no error message.
+async fn entity_auto_core_record_failures_do_not_advance_round() {
+    // Both pages were traversed but their record lookups failed.
     let crawler = ScriptedCrawler::new(vec![
         PageOutcome::Records(vec![piece("AAA-1")]),
         PageOutcome::Records(vec![piece("AAA-2")]),
         PageOutcome::NotFound,
     ]);
-    let recorded = run_entity_auto(&crawler, CancellationToken::new()).await;
-    let fin = assert_single_finalize(&recorded);
-    assert_eq!(fin.task_id, 7);
-    assert_eq!(fin.status, "completed");
-    assert!(fin.error_message.is_none());
+    let fin = run_entity_auto(&crawler, CancellationToken::new()).await;
+    assert_eq!(fin.status.as_str(), "failed");
+    assert!(fin.error.is_none());
 }
 
 #[tokio::test]
@@ -745,20 +631,18 @@ async fn entity_auto_midpage_non404_error_then_recover_is_failed() {
         PageOutcome::Records(vec![piece("AAA-2")]),
         PageOutcome::NotFound,
     ]);
-    let recorded = run_entity_auto(&crawler, CancellationToken::new()).await;
-    let fin = assert_single_finalize(&recorded);
-    assert_eq!(fin.status, "failed");
-    assert!(fin.error_message.is_none());
+    let fin = run_entity_auto(&crawler, CancellationToken::new()).await;
+    assert_eq!(fin.status.as_str(), "failed");
+    assert!(fin.error.is_none());
 }
 
 #[tokio::test]
 async fn entity_auto_broken_link_first_page_404_is_failed() {
     // 404 on page 1, no content -> Failed (broken link).
     let crawler = ScriptedCrawler::new(vec![PageOutcome::NotFound]);
-    let recorded = run_entity_auto(&crawler, CancellationToken::new()).await;
-    let fin = assert_single_finalize(&recorded);
-    assert_eq!(fin.status, "failed");
-    assert!(fin.error_message.is_none());
+    let fin = run_entity_auto(&crawler, CancellationToken::new()).await;
+    assert_eq!(fin.status.as_str(), "failed");
+    assert!(fin.error.is_none());
 }
 
 #[tokio::test]
@@ -770,10 +654,9 @@ async fn entity_auto_all_errors_until_404_is_failed() {
         PageOutcome::OtherError("e3".to_owned()),
         PageOutcome::NotFound,
     ]);
-    let recorded = run_entity_auto(&crawler, CancellationToken::new()).await;
-    let fin = assert_single_finalize(&recorded);
-    assert_eq!(fin.status, "failed");
-    assert!(fin.error_message.is_none());
+    let fin = run_entity_auto(&crawler, CancellationToken::new()).await;
+    assert_eq!(fin.status.as_str(), "failed");
+    assert!(fin.error.is_none());
 }
 
 #[tokio::test]
@@ -785,9 +668,8 @@ async fn entity_auto_empty_page_does_not_stop() {
         PageOutcome::Records(vec![piece("AAA-1")]),
         PageOutcome::NotFound,
     ]);
-    let recorded = run_entity_auto(&crawler, CancellationToken::new()).await;
-    let fin = assert_single_finalize(&recorded);
-    assert_eq!(fin.status, "completed");
+    let fin = run_entity_auto(&crawler, CancellationToken::new()).await;
+    assert_eq!(fin.status.as_str(), "failed");
 }
 
 #[tokio::test]
@@ -796,9 +678,8 @@ async fn entity_auto_cancel_is_cancelled() {
     let crawler = ScriptedCrawler::new(vec![PageOutcome::Records(vec![piece("AAA-1")])]);
     let token = CancellationToken::new();
     token.cancel();
-    let recorded = run_entity_auto(&crawler, token).await;
-    let fin = assert_single_finalize(&recorded);
-    assert_eq!(fin.status, "cancelled");
+    let fin = run_entity_auto(&crawler, token).await;
+    assert_eq!(fin.status.as_str(), "cancelled");
 }
 
 #[tokio::test]
@@ -811,11 +692,10 @@ async fn entity_auto_circuit_breaker_trips() {
     // A trailing 404 that must NEVER be reached (the breaker stops first).
     pages.push(PageOutcome::NotFound);
     let crawler = ScriptedCrawler::new(pages);
-    let recorded = run_entity_auto(&crawler, CancellationToken::new()).await;
-    let fin = assert_single_finalize(&recorded);
-    assert_eq!(fin.status, "failed");
+    let fin = run_entity_auto(&crawler, CancellationToken::new()).await;
+    assert_eq!(fin.status.as_str(), "failed");
     let msg = fin
-        .error_message
+        .error
         .as_ref()
         .expect("breaker must set an error message");
     assert!(
@@ -837,13 +717,12 @@ async fn entity_auto_intermittent_errors_do_not_trip_breaker() {
         PageOutcome::Records(vec![piece("AAA-2")]),
         PageOutcome::NotFound,
     ]);
-    let recorded = run_entity_auto(&crawler, CancellationToken::new()).await;
-    let fin = assert_single_finalize(&recorded);
-    assert_eq!(fin.status, "failed");
+    let fin = run_entity_auto(&crawler, CancellationToken::new()).await;
+    assert_eq!(fin.status.as_str(), "failed");
     assert!(
-        fin.error_message.is_none(),
+        fin.error.is_none(),
         "intermittent errors must not trip the breaker: {:?}",
-        fin.error_message
+        fin.error
     );
 }
 
@@ -855,7 +734,7 @@ async fn postgres_crawl_insertion_keeps_record_and_nested_entities_without_searc
     use crate::common::config::{setup_test_database, SearchBackend};
     use crate::domains::luna::{LunaService, LunaServiceTrait};
     use crate::domains::search::{SearchService, SearchServiceTrait};
-    use sea_orm::{ConnectionTrait as _, DbBackend, Statement};
+    use sea_orm::{ConnectionTrait as _, DbBackend, EntityTrait as _, Statement};
 
     let mut config = Config::from_env().expect("crawl persistence test requires APP_ENV=test");
     config.search_backend = SearchBackend::Postgres;
@@ -871,8 +750,7 @@ async fn postgres_crawl_insertion_keeps_record_and_nested_entities_without_searc
         .trigger_startup_sync()
         .await
         .expect("persist PostgreSQL mode");
-    let (repo, _, _) = RecordingCrawlTaskRepo::new();
-    let (mut service, _, _, _) = test_service(repo, Arc::new(RecordRepo));
+    let (mut service, _, _) = test_service(Arc::new(RecordRepo));
     service.db = db.clone();
     service.config = config.clone();
     let named = HashMap::from([(id.clone(), String::new())]);
@@ -891,10 +769,16 @@ async fn postgres_crawl_insertion_keeps_record_and_nested_entities_without_searc
         local_image_count: 0,
     };
     let result = service
-        .insert_crawled_record(&entry, &[], &id)
+        .insert_crawled_record(&entry, &[])
         .await
         .expect("persist crawled record");
-    assert_eq!(result, (id.clone(), 0, false));
+    assert_eq!(result, id);
+    let sources = crate::entities::crawl_media_manifest::Entity::find_by_id(&id)
+        .one(&db)
+        .await
+        .expect("read committed manifest")
+        .expect("expected media alongside metadata");
+    assert_eq!(sources.sources, serde_json::json!([]));
     let catalog = <LunaService as LunaServiceTrait>::create_service(config, db.clone());
     let record = catalog
         .record_service()
@@ -957,5 +841,40 @@ async fn postgres_crawl_insertion_keeps_record_and_nested_entities_without_searc
         .delete_idol(record.idols[0].idol.id)
         .await
         .expect("cleanup idol");
-    std::fs::remove_dir_all(scratch).expect("cleanup crawl test directory");
+    assert!(
+        !scratch.exists(),
+        "metadata commit creates no image directories"
+    );
 }
+
+#[tokio::test]
+async fn record_media_rejects_non_image_bytes_in_a_supported_extension() {
+    use crate::domains::luna::dto::{MediaAccessDto, MediaType};
+    use crate::domains::luna::FileServiceTrait as _;
+
+    let scratch = std::env::temp_dir().join(format!("media-fixture-{}", uuid::Uuid::new_v4()));
+    let folder = scratch.join("images/record/SYNTHETIC-1");
+    std::fs::create_dir_all(&folder).expect("create synthetic record folder");
+    std::fs::write(
+        folder.join("SYNTHETIC-1.jpg"),
+        b"<html>upstream error</html>",
+    )
+    .expect("write malformed fixture");
+    let mut config = test_config();
+    config.assets_private_path = scratch.to_string_lossy().into_owned();
+    let file_service = FileService::new(config);
+    let response = file_service
+        .serve_media_file(MediaAccessDto::new(
+            "SYNTHETIC-1".to_owned(),
+            MediaType::RecordImage,
+            None,
+        ))
+        .await;
+    std::fs::remove_dir_all(scratch).expect("remove synthetic record folder");
+    assert!(
+        matches!(response, Err(crate::common::error::AppError::NotFound(_))),
+        "an upstream HTML error masquerading as JPEG must not be served"
+    );
+}
+
+mod media_cases;

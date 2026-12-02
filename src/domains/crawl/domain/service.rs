@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use luneth::common::ImageData;
-use luneth::crawl::{CrawlError, CrawlInput};
+use luneth::crawl::{CrawlError, CrawlInput, RecordImageSource};
 use luneth::record::{RecordPiece, Recorder};
 use sea_orm::DatabaseConnection;
 
@@ -26,10 +26,10 @@ use super::repository::{CrawlTaskRepository, EntityProgressRepository};
 pub trait CrawlerTrait {
     async fn set_base_url(&self, base_url: String) -> Result<(), CrawlError>;
     async fn crawl_page(&self, url: &str) -> Result<Vec<RecordPiece>, CrawlError>;
-    async fn crawl_recorder_with_imgs(
-        &self,
-        input: CrawlInput,
-    ) -> Result<(Recorder, Arc<Vec<ImageData>>), CrawlError>;
+    async fn crawl_recorder(&self, input: CrawlInput) -> Result<Recorder, CrawlError>;
+    fn record_image_sources(&self, recorder: &Recorder) -> Vec<RecordImageSource>;
+    async fn fetch_record_image(&self, source: &RecordImageSource)
+        -> Result<ImageData, CrawlError>;
 
     async fn crawl_idol_image(&self, link: &str) -> Result<ImageData, CrawlError>;
 }
@@ -87,7 +87,20 @@ pub trait CrawlServiceTrait: Send + Sync {
         base_url: Option<String>,
     ) -> Result<(i64, TaskStatus), AppError>;
 
-    async fn cancel_task(&self, user_id: &str, task_id: i64) -> Result<(), AppError>;
+    async fn cancel_task(&self, user_id: &str, task_id: i64) -> Result<TaskStatus, AppError>;
+    async fn task_snapshot(
+        &self,
+        user_id: &str,
+        task_id: i64,
+    ) -> Result<Option<CrawlTask>, AppError>;
+    async fn successful_pages(&self, task_id: i64) -> Result<i64, AppError>;
+    async fn retry_task(&self, user_id: &str, task_id: i64) -> Result<CrawlTask, AppError>;
+    async fn retried_parents(
+        &self,
+        user_id: &str,
+        ids: &[i64],
+    ) -> Result<std::collections::HashSet<i64>, AppError>;
+
     async fn list_tasks(
         &self,
         user_id: &str,
@@ -109,12 +122,11 @@ pub trait CrawlServiceTrait: Send + Sync {
 
     async fn crawler_status(&self) -> CrawlerStatus;
 
-    async fn reconcile_startup(&self);
+    fn start_worker(self: Arc<Self>) -> tokio::task::JoinHandle<()>;
 
     /// Create up to `count` entity-auto-crawl tasks for entities of the given
-    /// type and selection scope. Bumps the round for `uncrawled` claims;
-    /// `failed` claims are round-neutral. Returns the created tasks plus the
-    /// remaining uncrawled-scope candidates after this pick.
+    /// type and selection scope. Claims leave the round untouched until a
+    /// task completes. Returns the created tasks and remaining candidates.
     async fn start_entity_auto_crawl(
         &self,
         user_id: &str,

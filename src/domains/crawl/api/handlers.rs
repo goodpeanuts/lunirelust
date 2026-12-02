@@ -1,3 +1,4 @@
+use crate::domains::crawl::CrawlServiceTrait;
 use axum::{
     extract::{Path, Query, State},
     response::{
@@ -6,11 +7,10 @@ use axum::{
     },
     Extension,
 };
-use futures::stream::Stream;
-use std::convert::Infallible;
+use futures::{stream::Stream, StreamExt as _};
 use std::pin::Pin;
-use tokio_stream::wrappers::BroadcastStream;
-use tokio_stream::StreamExt as _;
+use std::time::Duration;
+use tokio::sync::broadcast::error::RecvError;
 
 use crate::common::app_state::AppState;
 use crate::common::dto::RestApiResponse;
@@ -26,7 +26,7 @@ use crate::domains::crawl::dto::task_dto::{
     EntityProgressListResponse, EntityProgressQuery, EntityProgressSummary,
     EntityProgressSummaryQuery, ListTasksQuery, PageResultResponse, SseEvent, StartAutoRequest,
     StartBatchRequest, StartEntityAutoCrawlRequest, StartIdolRequest, StartUpdateRequest,
-    TaskDetailResponse, TaskListItem, TaskListResponse, TaskResponse, TaskSummary,
+    TaskDetailResponse, TaskListItem, TaskListResponse, TaskResponse,
 };
 use validator::Validate as _;
 
@@ -297,7 +297,7 @@ pub async fn get_entity_progress_summary(
     path = "/crawl/tasks/{id}/cancel",
     params(("id" = i64, Path, description = "Task ID")),
     responses(
-        (status = 200, description = "Task cancelled"),
+        (status = 200, description = "Queued task cancelled or running task cancelling", body = TaskResponse),
         (status = 401, description = "Unauthorized"),
         (status = 404, description = "Task not found"),
         (status = 409, description = "Cannot cancel a terminal task"),
@@ -310,12 +310,42 @@ pub async fn cancel_task(
     Extension(claims): Extension<Claims>,
     Path(task_id): Path<i64>,
 ) -> Result<impl IntoResponse, AppError> {
-    state
+    let status = state
         .crawl_service
         .cancel_task(&claims.sub, task_id)
         .await?;
+    Ok(RestApiResponse::success(TaskResponse {
+        task_id,
+        status: status.as_str().to_owned(),
+    }))
+}
 
-    Ok(RestApiResponse::success(()))
+#[utoipa::path(
+    post,
+    path = "/crawl/tasks/{id}/retry",
+    params(("id" = i64, Path, description = "Original task ID")),
+    responses(
+        (status = 202, description = "New or existing active retry", body = TaskResponse),
+        (status = 401, description = "Unauthorized"),
+        (status = 404, description = "Task not found for this account"),
+        (status = 409, description = "Task has no retryable work or the retry has finished"),
+    ),
+    security(("bearer_auth" = [])),
+    tag = "Crawl"
+)]
+pub async fn retry_task(
+    State(state): State<AppState>,
+    Extension(claims): Extension<Claims>,
+    Path(task_id): Path<i64>,
+) -> Result<impl IntoResponse, AppError> {
+    let retry = state.crawl_service.retry_task(&claims.sub, task_id).await?;
+    Ok((
+        axum::http::StatusCode::ACCEPTED,
+        RestApiResponse::success(TaskResponse {
+            task_id: retry.id,
+            status: retry.status.as_str().to_owned(),
+        }),
+    ))
 }
 
 #[utoipa::path(
@@ -360,22 +390,8 @@ pub async fn list_tasks(
         )
         .await?;
 
-    let items: Vec<TaskListItem> = tasks
-        .into_iter()
-        .map(|t| TaskListItem {
-            id: t.id,
-            task_type: t.task_type.as_str().to_owned(),
-            status: t.status.as_str().to_owned(),
-            total_codes: t.total_codes,
-            success_count: t.success_count,
-            fail_count: t.fail_count,
-            skip_count: t.skip_count,
-            error_message: t.error_message,
-            created_at: t.created_at,
-            started_at: t.started_at,
-            completed_at: t.completed_at,
-        })
-        .collect();
+    let mut items: Vec<TaskListItem> = tasks.into_iter().map(TaskListItem::from).collect();
+    set_retry_availability(state.crawl_service.as_ref(), &claims.sub, &mut items).await?;
 
     Ok(RestApiResponse::success(TaskListResponse {
         tasks: items,
@@ -412,19 +428,13 @@ pub async fn get_task_detail(
             // before d.task / d.page_results are moved into the response below.
             let entity_auto = compute_entity_auto_detail(&d.task, &d.page_results);
 
-            let task_item = TaskListItem {
-                id: d.task.id,
-                task_type: d.task.task_type.as_str().to_owned(),
-                status: d.task.status.as_str().to_owned(),
-                total_codes: d.task.total_codes,
-                success_count: d.task.success_count,
-                fail_count: d.task.fail_count,
-                skip_count: d.task.skip_count,
-                error_message: d.task.error_message,
-                created_at: d.task.created_at,
-                started_at: d.task.started_at,
-                completed_at: d.task.completed_at,
-            };
+            let mut task_item = TaskListItem::from(d.task);
+            set_retry_availability(
+                state.crawl_service.as_ref(),
+                &claims.sub,
+                std::slice::from_mut(&mut task_item),
+            )
+            .await?;
 
             let code_results: Vec<CodeResultResponse> = d
                 .code_results
@@ -461,9 +471,23 @@ pub async fn get_task_detail(
     }
 }
 
-/// Build the `entity_auto` detail block for a task (None for non-entity-auto
-/// tasks). Counts real non-404 source page errors: the first-404 end-of-listing
-/// page and restart-interrupted pages are excluded by message prefix.
+async fn set_retry_availability(
+    service: &dyn CrawlServiceTrait,
+    user: &str,
+    tasks: &mut [TaskListItem],
+) -> Result<(), AppError> {
+    let eligible: Vec<i64> = tasks.iter().filter(|t| t.can_retry).map(|t| t.id).collect();
+    if !eligible.is_empty() {
+        let parents = service.retried_parents(user, &eligible).await?;
+        for task in tasks {
+            task.can_retry &= !parents.contains(&task.id);
+        }
+    }
+    Ok(())
+}
+
+/// Build the `entity_auto` detail block. A 404 before any content is a source error.
+/// Older tasks recorded a normal listing end as a failed page with a 404 message.
 fn compute_entity_auto_detail(
     task: &CrawlTask,
     page_results: &[CrawlPageResult],
@@ -477,6 +501,11 @@ fn compute_entity_auto_detail(
         return None;
     };
 
+    let first_content = page_results
+        .iter()
+        .filter(|p| p.status == PageResultStatus::Success && p.records_found > 0)
+        .map(|p| p.page_number)
+        .min();
     let mut success_pages = 0i32;
     let mut failed_page_numbers: Vec<i32> = Vec::new();
     for p in page_results {
@@ -484,8 +513,9 @@ fn compute_entity_auto_detail(
             success_pages += 1;
         } else if p.status == PageResultStatus::Failed {
             let excluded = p.error_message.as_deref().is_some_and(|m| {
-                m.starts_with("Page not found (404)")
-                    || m.starts_with("Page processing interrupted")
+                m.starts_with("Page processing interrupted")
+                    || (m.starts_with("Page not found (404)")
+                        && first_content.is_some_and(|first| first < p.page_number))
             });
             if !excluded {
                 failed_page_numbers.push(p.page_number);
@@ -505,7 +535,24 @@ fn compute_entity_auto_detail(
     })
 }
 
-type BoxedSseStream = Pin<Box<dyn Stream<Item = Result<SseEventInner, Infallible>> + Send>>;
+type BoxedSseStream = Pin<Box<dyn Stream<Item = Result<SseEventInner, axum::Error>> + Send>>;
+
+async fn persisted_event(
+    service: &dyn CrawlServiceTrait,
+    user: &str,
+    task_id: i64,
+) -> Result<SseEvent, AppError> {
+    let task = service
+        .task_snapshot(user, task_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Task not found".to_owned()))?;
+    let pages = if task.status.is_terminal() {
+        service.successful_pages(task_id).await?
+    } else {
+        0
+    };
+    Ok(SseEvent::snapshot(&task, pages))
+}
 
 #[utoipa::path(
     get,
@@ -519,145 +566,58 @@ type BoxedSseStream = Pin<Box<dyn Stream<Item = Result<SseEventInner, Infallible
     security(("bearer_auth" = [])),
     tag = "Crawl"
 )]
-#[expect(clippy::too_many_lines)]
 pub async fn stream_task(
     State(state): State<AppState>,
     Extension(claims): Extension<Claims>,
     Path(task_id): Path<i64>,
 ) -> Result<Sse<BoxedSseStream>, AppError> {
-    let user_id = claims.sub.clone();
-
-    // Subscribe to broadcast channel FIRST to avoid race with terminal events.
-    let task_manager = state.crawl_service.task_manager();
-    let mgr = task_manager.lock().await;
-    let rx = mgr.broadcast_tx().subscribe();
-    drop(mgr);
-
-    // Read current task state from DB.
-    let detail = state
-        .crawl_service
-        .get_task_detail(&user_id, task_id)
-        .await?
-        .ok_or_else(|| AppError::NotFound("Task not found".to_owned()))?;
-
-    let task_status = detail.task.status.clone();
-
-    // If task is already terminal, emit terminal event and close
-    if task_status.is_terminal() {
-        let terminal_event = match &task_status {
-            TaskStatus::Completed | TaskStatus::Failed => SseEvent::TaskCompleted {
-                task_id,
-                user_id: user_id.clone(),
-                status: task_status.as_str().to_owned(),
-                summary: TaskSummary {
-                    total: detail.task.total_codes,
-                    success: detail.task.success_count,
-                    failed: detail.task.fail_count,
-                    skipped: detail.task.skip_count,
-                    pages_crawled: detail
-                        .page_results
-                        .iter()
-                        .filter(|p| matches!(p.status, PageResultStatus::Success))
-                        .count() as i64,
-                },
-            },
-            TaskStatus::Cancelled => SseEvent::TaskCancelled {
-                task_id,
-                user_id: user_id.clone(),
-                summary: TaskSummary {
-                    total: detail.task.total_codes,
-                    success: detail.task.success_count,
-                    failed: detail.task.fail_count,
-                    skipped: detail.task.skip_count,
-                    pages_crawled: detail
-                        .page_results
-                        .iter()
-                        .filter(|p| matches!(p.status, PageResultStatus::Success))
-                        .count() as i64,
-                },
-            },
-            _ => unreachable!(),
-        };
-
-        let data = serde_json::to_string(&terminal_event).unwrap_or_default();
-        let event = SseEventInner::default()
-            .event(terminal_event.event_type())
-            .data(data);
-
-        let stream: BoxedSseStream = Box::pin(futures::stream::once(async move { Ok(event) }));
-        return Ok(Sse::new(stream).keep_alive(KeepAlive::default()));
-    }
-
-    // For queued/running tasks: emit initial stats snapshot
-    let initial_stats = SseEvent::Stats {
-        task_id,
-        user_id: user_id.clone(),
-        success_count: detail.task.success_count,
-        fail_count: detail.task.fail_count,
-        skip_count: detail.task.skip_count,
-        total: detail.task.total_codes,
+    let user = claims.sub;
+    let service = state.crawl_service;
+    // Subscribe before reading; the revision discards earlier broadcasts already included in the snapshot.
+    let (mut rx, stop) = {
+        let manager = service.task_manager();
+        let manager = manager.lock().await;
+        (manager.broadcast_tx().subscribe(), manager.shutdown_token())
     };
-
-    let initial_data = serde_json::to_string(&initial_stats).unwrap_or_default();
-    let initial_event = SseEventInner::default()
-        .event("task:stats")
-        .data(initial_data);
-
-    let crawl_service = state.crawl_service.clone();
-
-    // Async stream: forwards matching events, closes on terminal, and
-    // emits real stats on lag instead of a placeholder.
-    let live_stream = async_stream::stream! {
-        let mut stream = BroadcastStream::new(rx);
+    let initial = persisted_event(service.as_ref(), &user, task_id).await?;
+    let updates = async_stream::stream! {
+        let mut revision = initial.revision();
+        let terminal = initial.is_terminal();
+        yield SseEventInner::default().event(initial.event_type()).json_data(&initial);
+        if terminal { return; }
+        let interval = Duration::from_secs(15);
+        let mut poll = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            let item = stream.next().await;
-            match item {
-                Some(Ok(event)) => {
-                    if event.task_id() == task_id && event.user_id() == user_id {
-                        let is_terminal = event.is_terminal();
-                        let data = serde_json::to_string(&event).unwrap_or_default();
-                        let sse = SseEventInner::default()
-                            .event(event.event_type())
-                            .data(data);
-                        yield Ok::<SseEventInner, Infallible>(sse);
-                        if is_terminal {
-                            break;
-                        }
-                    }
+            let broadcast = tokio::select! {
+                item = rx.recv() => match item {
+                    Ok(event) if event.task_id() == task_id && event.user_id() == user => Some(event),
+                    Ok(_) => continue,
+                    Err(RecvError::Lagged(_)) => None,
+                    Err(RecvError::Closed) => break,
+                },
+                _ = poll.tick() => None,
+            };
+            let event = if let Some(event) = broadcast {
+                event
+            } else {
+                // Also catches a commit followed by a worker exit before broadcast.
+                match persisted_event(service.as_ref(), &user, task_id).await {
+                    Ok(event) => event,
+                    Err(_) => break,
                 }
-                Some(Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(_))) => {
-                    // Query DB for real counts and emit a proper task:stats event.
-                    let stats_event = crawl_service
-                        .get_task_detail(&user_id, task_id)
-                        .await
-                        .ok()
-                        .flatten()
-                        .map(|d| SseEvent::Stats {
-                            task_id,
-                            user_id: user_id.clone(),
-                            success_count: d.task.success_count,
-                            fail_count: d.task.fail_count,
-                            skip_count: d.task.skip_count,
-                            total: d.task.total_codes,
-                        });
-                    if let Some(stats) = stats_event {
-                        let data = serde_json::to_string(&stats).unwrap_or_default();
-                        let sse = SseEventInner::default()
-                            .event("task:stats")
-                            .data(data);
-                        yield Ok(sse);
-                    }
-                }
-                None => break,
+            };
+            if let Some(next) = event.revision() {
+                if revision.is_some_and(|last| next <= last) { continue; }
+                revision = Some(next);
             }
+            let terminal = event.is_terminal();
+            yield SseEventInner::default().event(event.event_type()).json_data(&event);
+            if terminal { break; }
         }
     };
-
-    // Prepend initial stats event
-    let full_stream: BoxedSseStream =
-        Box::pin(futures::stream::once(async move { Ok(initial_event) }).chain(live_stream));
-
-    Ok(Sse::new(full_stream).keep_alive(KeepAlive::default()))
+    let updates = updates.take_until(stop.cancelled_owned());
+    Ok(Sse::new(Box::pin(updates) as BoxedSseStream).keep_alive(KeepAlive::default()))
 }
 
 #[utoipa::path(
@@ -673,15 +633,10 @@ pub async fn stream_task(
 )]
 pub async fn initialize_crawler(
     State(state): State<AppState>,
-    Extension(_claims): Extension<Claims>,
+    Extension(claims): Extension<Claims>,
 ) -> Result<impl IntoResponse, AppError> {
     state.crawl_service.initialize_crawler().await?;
-
-    let status = state.crawl_service.crawler_status().await;
-    Ok(RestApiResponse::success(CrawlerStatusResponse {
-        initialized: status.initialized,
-        idle: status.idle,
-    }))
+    crawler_health(State(state), Extension(claims)).await
 }
 
 #[utoipa::path(
@@ -696,13 +651,18 @@ pub async fn initialize_crawler(
 )]
 pub async fn crawler_health(
     State(state): State<AppState>,
-    Extension(_claims): Extension<Claims>,
-) -> impl IntoResponse {
-    let status = state.crawl_service.crawler_status().await;
-    RestApiResponse::success(CrawlerStatusResponse {
-        initialized: status.initialized,
-        idle: status.idle,
-    })
+    Extension(claims): Extension<Claims>,
+) -> Result<impl IntoResponse, AppError> {
+    let service = state.crawl_service;
+    let mut status = service.crawler_status().await;
+    if let Some(id) = status.current_task_id {
+        if service.task_snapshot(&claims.sub, id).await?.is_none() {
+            status.current_task_id = None;
+        }
+    }
+    Ok(RestApiResponse::success(CrawlerStatusResponse::from(
+        status,
+    )))
 }
 
 #[cfg(test)]
@@ -731,12 +691,47 @@ mod tests {
             max_pages: None,
             total_codes: 0,
             success_count: 0,
+            partial_count: 0,
+            revision: 0,
+            retry_of: None,
             fail_count: 0,
             skip_count: 0,
             error_message: None,
             created_at: Utc::now(),
             started_at: None,
             completed_at: None,
+        }
+    }
+
+    #[test]
+    fn snapshots_retain_persisted_state_revision_and_partial_counts() {
+        use crate::domains::crawl::dto::task_dto::SseEvent;
+        let mut task = task_of(TaskType::Batch, None);
+        task.revision = 42;
+        task.partial_count = 2;
+        for status in [
+            TaskStatus::Queued,
+            TaskStatus::Running,
+            TaskStatus::Cancelling,
+            TaskStatus::Interrupted,
+            TaskStatus::Completed,
+            TaskStatus::Cancelled,
+            TaskStatus::Failed,
+        ] {
+            task.status = status;
+            let event = SseEvent::snapshot(&task, 3);
+            let data = serde_json::to_value(&event).expect("serialized snapshot");
+            assert_eq!(event.task_id(), task.id);
+            assert_eq!(event.revision(), Some(task.revision));
+            assert_eq!(data["status"], task.status.as_str());
+            if task.status.is_terminal() {
+                assert!(event.is_terminal());
+                assert_eq!(data["summary"]["partial"], 2);
+                assert_eq!(data["summary"]["pages_crawled"], 3);
+            } else {
+                assert_eq!(event.event_type(), "task:stats");
+                assert_eq!(data["partial_count"], 2);
+            }
         }
     }
 
@@ -760,6 +755,7 @@ mod tests {
 
     fn entity_payload() -> String {
         serde_json::to_string(&CrawlTaskInput::EntityAutoCrawl(EntityAutoCrawlTaskInput {
+            retry_codes: None,
             entity_type: EntityAutoCrawlType::Idol,
             entity_id: 12,
             entity_name: "n".to_owned(),
@@ -825,6 +821,30 @@ mod tests {
         ];
         let d = compute_entity_auto_detail(&task, &pages).expect("entity_auto");
         assert_eq!(d.failed_page_numbers, vec![2, 5]);
+    }
+
+    #[test]
+    fn detail_counts_a_missing_entity_listing_before_any_content() {
+        let task = task_of(TaskType::EntityAutoCrawl, Some(entity_payload()));
+        let missing = |n| page(n, PageResultStatus::Failed, 0, Some("Page not found (404)"));
+        for (missing_page, pages) in [
+            (1, vec![missing(1)]),
+            (
+                2,
+                vec![page(1, PageResultStatus::Success, 0, None), missing(2)],
+            ),
+        ] {
+            let d = compute_entity_auto_detail(&task, &pages).expect("entity task");
+            assert_eq!(d.failed_pages, 1);
+            assert_eq!(d.failed_page_numbers, vec![missing_page]);
+        }
+        let pages = [
+            page(1, PageResultStatus::Success, 3, None),
+            page(2, PageResultStatus::End, 0, None),
+        ];
+        let d = compute_entity_auto_detail(&task, &pages).expect("entity task");
+        assert_eq!(d.success_pages, 1);
+        assert!(d.failed_page_numbers.is_empty());
     }
 
     #[test]

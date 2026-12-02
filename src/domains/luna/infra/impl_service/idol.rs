@@ -1,3 +1,5 @@
+use super::file::FileService;
+use crate::domains::luna::FileServiceTrait as _;
 use crate::domains::search::SearchEntityType;
 use crate::{
     common::{config::Config, error::AppError},
@@ -12,9 +14,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use sea_orm::{DatabaseConnection, TransactionTrait as _};
-use std::path::Path;
 use std::sync::Arc;
-use tokio::fs;
 
 /// Service struct for handling idol-related operations.
 #[derive(Clone)]
@@ -248,6 +248,9 @@ impl IdolServiceTrait for IdolService {
             .await
             .map_err(AppError::DatabaseError)?;
 
+        let mut config = self.config.clone();
+        config.assets_private_path = assets_private_path.to_owned();
+        let files = FileService::new(config);
         let mut idols_without_images = Vec::new();
 
         for idol in all_idols {
@@ -255,43 +258,7 @@ impl IdolServiceTrait for IdolService {
                 continue; // Skip invalid idols
             }
 
-            // Check if the media directory exists and has images
-            let idol_media_dir = Path::new(assets_private_path)
-                .join("images")
-                .join("idol")
-                .join(&idol.name);
-
-            let has_images = if idol_media_dir.exists() {
-                // Check if directory has any image files
-                match fs::read_dir(&idol_media_dir).await {
-                    Ok(mut entries) => {
-                        let mut has_any_images = false;
-                        while let Ok(Some(entry)) = entries.next_entry().await {
-                            if let Some(file_name) = entry.file_name().to_str() {
-                                let file_path = entry.path();
-                                if file_path.is_file() {
-                                    // Check if it's an image file
-                                    let extension = file_name
-                                        .split('.')
-                                        .next_back()
-                                        .unwrap_or("")
-                                        .to_lowercase();
-                                    if self.config.asset_allowed_extensions.contains(&extension) {
-                                        has_any_images = true;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        has_any_images
-                    }
-                    Err(_) => false,
-                }
-            } else {
-                false
-            };
-
-            if !has_images {
+            if !files.idol_image_exists(&idol.name).await? {
                 idols_without_images.push(IdolWithoutImageDto {
                     id: idol.id,
                     name: idol.name,

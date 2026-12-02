@@ -46,9 +46,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Persist search mode before any catalog writes or start the optional indexer.
     state.search_service.trigger_startup_sync().await?;
 
-    // Reconcile stale crawl tasks from previous run.
-    state.crawl_service.reconcile_startup().await;
-
+    let crawl_service = state.crawl_service.clone();
     let app = create_router(state);
 
     let addr = format!("{}:{}", config.service_host, config.service_port);
@@ -57,9 +55,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let listener = tokio::net::TcpListener::bind(&addr).await?;
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    let stop = crawl_service.task_manager().lock().await.shutdown_token();
+    let worker = crawl_service.start_worker();
+    let signal = stop.clone();
+    let serving = axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            signal.cancel();
+        })
+        .await;
+    stop.cancel();
+    worker.await?;
+    serving?;
 
     #[cfg(feature = "opentelemetry")]
     shutdown_opentelemetry(&opentelemetry_tracer_provider)?;

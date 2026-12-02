@@ -1,3 +1,5 @@
+use crate::domains::crawl::domain::model::{CrawlTask, TaskStatus};
+use crate::domains::crawl::infra::crawler::{BrowserState, CrawlerStatus, WorkerState};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -120,12 +122,38 @@ pub struct TaskListItem {
     pub status: String,
     pub total_codes: i32,
     pub success_count: i32,
+    pub partial_count: i32,
+    pub revision: i64,
+    pub retry_of: Option<i64>,
+    pub can_retry: bool,
     pub fail_count: i32,
     pub skip_count: i32,
     pub error_message: Option<String>,
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub completed_at: Option<DateTime<Utc>>,
+}
+
+impl From<CrawlTask> for TaskListItem {
+    fn from(task: CrawlTask) -> Self {
+        Self {
+            id: task.id,
+            task_type: task.task_type.as_str().to_owned(),
+            status: task.status.as_str().to_owned(),
+            total_codes: task.total_codes,
+            success_count: task.success_count,
+            partial_count: task.partial_count,
+            fail_count: task.fail_count,
+            skip_count: task.skip_count,
+            revision: task.revision,
+            retry_of: task.retry_of,
+            can_retry: task.can_retry(),
+            error_message: task.error_message,
+            created_at: task.created_at,
+            started_at: task.started_at,
+            completed_at: task.completed_at,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -221,11 +249,9 @@ pub struct EntityProgressListResponse {
 
 /// Entity-auto-crawl detail block attached to `TaskDetailResponse`.
 ///
-/// `failed_pages` / `failed_page_numbers` count only REAL non-404 source page
-/// errors: the first-404 end-of-listing page and restart-interrupted pages are
-/// excluded. There is no `stop_reason` field; the stop reason is conveyed by
-/// the task's `status` plus `crawl_task.error_message` (the breaker path writes
-/// a message beginning `Circuit breaker:`).
+/// `failed_pages` and `failed_page_numbers` count source errors, including a
+/// 404 before any listing content. A normal end after content and interrupted
+/// pages are excluded. The task status and error message carry the stop reason.
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct EntityAutoCrawlDetail {
     pub entity_type: String,
@@ -240,6 +266,24 @@ pub struct EntityAutoCrawlDetail {
 pub struct CrawlerStatusResponse {
     pub initialized: bool,
     pub idle: bool,
+    pub worker_status: WorkerState,
+    pub browser_status: BrowserState,
+    /// Visible only to the task owner.
+    pub current_task_id: Option<i64>,
+    pub last_error: Option<String>,
+}
+
+impl From<CrawlerStatus> for CrawlerStatusResponse {
+    fn from(status: CrawlerStatus) -> Self {
+        Self {
+            initialized: status.initialized,
+            idle: status.idle,
+            worker_status: status.worker_status,
+            browser_status: status.browser_status,
+            current_task_id: status.current_task_id,
+            last_error: status.last_error,
+        }
+    }
 }
 
 // --- SSE Event DTOs ---
@@ -281,6 +325,9 @@ pub enum SseEvent {
     Stats {
         task_id: i64,
         user_id: String,
+        status: String,
+        revision: i64,
+        partial_count: i32,
         success_count: i32,
         fail_count: i32,
         skip_count: i32,
@@ -298,6 +345,7 @@ pub enum SseEvent {
     TaskCompleted {
         task_id: i64,
         user_id: String,
+        revision: i64,
         status: String,
         summary: TaskSummary,
     },
@@ -305,6 +353,8 @@ pub enum SseEvent {
     TaskCancelled {
         task_id: i64,
         user_id: String,
+        status: String,
+        revision: i64,
         summary: TaskSummary,
     },
 }
@@ -313,12 +363,67 @@ pub enum SseEvent {
 pub struct TaskSummary {
     pub total: i32,
     pub success: i32,
+    pub partial: i32,
     pub failed: i32,
     pub skipped: i32,
     pub pages_crawled: i64,
 }
 
 impl SseEvent {
+    pub fn snapshot(task: &CrawlTask, pages: i64) -> Self {
+        let task_id = task.id;
+        let user_id = task.user_id.clone();
+        let revision = task.revision;
+        let status = task.status.as_str().to_owned();
+        if !task.status.is_terminal() {
+            return Self::Stats {
+                task_id,
+                user_id,
+                status,
+                revision,
+                total: task.total_codes,
+                success_count: task.success_count,
+                partial_count: task.partial_count,
+                fail_count: task.fail_count,
+                skip_count: task.skip_count,
+            };
+        }
+        let summary = TaskSummary {
+            total: task.total_codes,
+            success: task.success_count,
+            partial: task.partial_count,
+            failed: task.fail_count,
+            skipped: task.skip_count,
+            pages_crawled: pages,
+        };
+        if task.status == TaskStatus::Cancelled {
+            Self::TaskCancelled {
+                task_id,
+                user_id,
+                status,
+                revision,
+                summary,
+            }
+        } else {
+            Self::TaskCompleted {
+                task_id,
+                user_id,
+                status,
+                revision,
+                summary,
+            }
+        }
+    }
+
+    pub fn revision(&self) -> Option<i64> {
+        match self {
+            Self::Stats { revision, .. }
+            | Self::TaskCompleted { revision, .. }
+            | Self::TaskCancelled { revision, .. } => Some(*revision),
+            _ => None,
+        }
+    }
+
     pub fn task_id(&self) -> i64 {
         match self {
             Self::TaskStarted { task_id, .. }
@@ -495,9 +600,11 @@ mod tests {
             task_id: 1,
             user_id: "u".to_owned(),
             status: "completed".to_owned(),
+            revision: 4,
             summary: TaskSummary {
                 total: 10,
                 success: 8,
+                partial: 0,
                 failed: 1,
                 skipped: 1,
                 pages_crawled: 3,
@@ -508,9 +615,12 @@ mod tests {
         let cancelled = SseEvent::TaskCancelled {
             task_id: 1,
             user_id: "u".to_owned(),
+            revision: 7,
+            status: "cancelled".to_owned(),
             summary: TaskSummary {
                 total: 10,
                 success: 5,
+                partial: 0,
                 failed: 0,
                 skipped: 0,
                 pages_crawled: 1,

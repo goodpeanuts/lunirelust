@@ -1,40 +1,198 @@
 use chrono::Utc;
 use luneth::common::ImageData;
-use luneth::crawl::CrawlInput;
-use luneth::record::RecordEntry;
+use luneth::crawl::{CrawlError, CrawlInput, RecordImageSource};
+use luneth::record::{RecordEntry, Recorder};
 use sea_orm::{
-    ActiveModelTrait as _, DatabaseConnection, EntityTrait as _, Set, TransactionTrait as _,
+    sea_query::Expr, ColumnTrait as _, DatabaseConnection, DbErr, EntityTrait as _,
+    QueryFilter as _, TransactionTrait as _,
 };
 
 use crate::common::error::AppError;
-use crate::domains::crawl::domain::model::{PageResultStatus, TaskStatus};
 use crate::domains::crawl::domain::service::CrawlerTrait;
-use crate::domains::crawl::dto::task_dto::{SseEvent, TaskSummary};
+use crate::domains::crawl::dto::task_dto::SseEvent;
 use crate::domains::luna::dto::{
-    CreateDirectorDto, CreateGenreDto, CreateIdolDto, CreateLabelDto, CreateLinkDto,
-    CreateRecordDto, CreateSeriesDto, CreateStudioDto,
+    valid_media_component, CreateDirectorDto, CreateGenreDto, CreateIdolDto, CreateLabelDto,
+    CreateLinkDto, CreateRecordDto, CreateSeriesDto, CreateStudioDto,
 };
 use crate::domains::luna::outbox_entity_upsert;
 use crate::domains::search::{
     OutboxRepo, OutboxRepository as _, SearchEntityType, TombstoneRepo, TombstoneRepository as _,
 };
-use crate::entities::record;
+use crate::entities::{crawl_code_result, record};
 
 use super::CrawlService;
 
-pub(super) enum ProcessResult {
-    Success,
-    Partial,
-    Failed,
-    Skipped,
+mod media;
+use media::{load_sources, store_sources, ImageRepair};
+
+pub(super) use crate::domains::crawl::domain::model::CodeResultStatus as ProcessResult;
+
+#[derive(Debug, thiserror::Error)]
+enum RecordWorkError {
+    #[error("Metadata request failed: {0}")]
+    Metadata(#[from] CrawlError),
+    #[error(transparent)]
+    Application(#[from] AppError),
+    #[error(transparent)]
+    Database(#[from] DbErr),
+}
+
+struct RecordWork {
+    id: String,
+    changed: bool,
+    media: ImageRepair,
+}
+
+impl RecordWork {
+    fn status(&self) -> ProcessResult {
+        if self.media.pending.is_some() {
+            ProcessResult::Partial
+        } else if self.changed || self.media.downloaded > 0 {
+            ProcessResult::Success
+        } else {
+            ProcessResult::Skipped
+        }
+    }
+}
+
+fn record_links(entry: &RecordEntry) -> Vec<CreateLinkDto> {
+    entry
+        .share_magnet_links
+        .iter()
+        .filter(|link| !link.link.trim().is_empty())
+        .map(|link| CreateLinkDto {
+            name: if link.name.is_empty() {
+                "None".to_owned()
+            } else {
+                link.name.clone()
+            },
+            size: link.size.parse().ok(),
+            date: link.date.parse().ok(),
+            link: link.link.clone(),
+            star: Some(link.star),
+        })
+        .collect()
+}
+
+fn validated_sources(
+    id: &str,
+    recorder: &Recorder,
+    crawler: &dyn CrawlerTrait,
+) -> Result<Vec<RecordImageSource>, AppError> {
+    if !valid_media_component(id) || !id.eq_ignore_ascii_case(&recorder.record.id) {
+        return Err(AppError::ValidationError(
+            "Unexpected record identifier in metadata".to_owned(),
+        ));
+    }
+    let mut sources = crawler.record_image_sources(recorder);
+    for source in &mut sources {
+        if let Some(suffix) = source.name.strip_prefix(&recorder.record.id) {
+            source.name = format!("{id}{suffix}");
+        }
+    }
+    Ok(sources)
 }
 
 impl CrawlService {
-    #[expect(
-        clippy::let_underscore_must_use,
-        clippy::let_underscore_untyped,
-        clippy::too_many_lines
-    )]
+    async fn repair_existing_record(
+        &self,
+        id: String,
+        input: CrawlInput,
+        discover: bool,
+        crawler: &dyn CrawlerTrait,
+    ) -> Result<RecordWork, RecordWorkError> {
+        let sources = if let Some(stored) = load_sources(&self.db, &id).await? {
+            stored
+        } else {
+            // Older installations can have partial results from before manifests existed.
+            let prior_partial = discover
+                || crawl_code_result::Entity::find()
+                    .filter(crawl_code_result::Column::RecordId.eq(&id))
+                    .filter(crawl_code_result::Column::Status.eq("partial"))
+                    .one(&self.db)
+                    .await?
+                    .is_some();
+            if prior_partial {
+                let recorder = crawler.crawl_recorder(input).await?;
+                let sources = validated_sources(&id, &recorder, crawler)?;
+                store_sources(&self.db, &id, &sources).await?;
+                sources
+            } else {
+                Vec::new()
+            }
+        };
+        let media = self.repair_record_media(&id, &sources, crawler).await?;
+        Ok(RecordWork {
+            id,
+            changed: false,
+            media,
+        })
+    }
+
+    async fn crawl_record(
+        &self,
+        input: CrawlInput,
+        crawler: &dyn CrawlerTrait,
+    ) -> Result<RecordWork, RecordWorkError> {
+        let code = input.get_code().to_uppercase();
+        if let Some(existing) = self.record_repo.find_by_id(&self.db, code.clone()).await? {
+            return self
+                .repair_existing_record(existing.id, input, false, crawler)
+                .await;
+        }
+        let recorder = crawler.crawl_recorder(input).await?;
+        let sources = validated_sources(&code, &recorder, crawler)?;
+        let mut entry = recorder.record;
+        entry.id = code;
+        let id = self.insert_crawled_record(&entry, &sources).await?;
+        // The expected source list and metadata are committed before the first image request.
+        let media = self.repair_record_media(&id, &sources, crawler).await?;
+        Ok(RecordWork {
+            id,
+            changed: true,
+            media,
+        })
+    }
+
+    async fn record_work_result(
+        &self,
+        task_id: i64,
+        user_id: &str,
+        code: &str,
+        result: Result<RecordWork, RecordWorkError>,
+    ) -> Result<Option<ProcessResult>, DbErr> {
+        match result {
+            Err(RecordWorkError::Metadata(CrawlError::Cancelled)) => Ok(None),
+            Ok(work) => {
+                let result = work.status();
+                self.persist_code_result_and_emit_progress(
+                    task_id,
+                    user_id,
+                    code,
+                    result.as_str(),
+                    Some(&work.id),
+                    work.media.downloaded,
+                    work.media.pending.as_deref(),
+                )
+                .await?;
+                Ok(Some(result))
+            }
+            Err(err) => {
+                self.persist_code_result_and_emit_progress(
+                    task_id,
+                    user_id,
+                    code,
+                    "failed",
+                    None,
+                    0,
+                    Some(&err.to_string()),
+                )
+                .await?;
+                Ok(Some(ProcessResult::Failed))
+            }
+        }
+    }
+
     pub(super) async fn process_single_code(
         &self,
         task_id: i64,
@@ -43,167 +201,113 @@ impl CrawlService {
         mark_viewed: bool,
         user_id: &str,
         crawler: &dyn CrawlerTrait,
-    ) -> ProcessResult {
+    ) -> Result<Option<ProcessResult>, DbErr> {
         let code = input.get_code().to_uppercase();
-        match self.record_repo.find_by_id(&self.db, code.clone()).await {
-            Ok(Some(_)) => {
-                if mark_liked {
-                    let _ = self
-                        .interaction_repo
-                        .mark_liked(&self.db, user_id, &code)
-                        .await;
-                }
-                if mark_viewed {
-                    let _ = self
-                        .interaction_repo
-                        .mark_viewed(&self.db, user_id, &code)
-                        .await;
-                }
-                let _ = self
-                    .repo
-                    .create_code_result(&self.db, task_id, &code, "skipped", Some(&code), 0, None)
-                    .await;
-                self.emit_code_progress_async(task_id, user_id, &code, "skipped", Some(&code), 0)
-                    .await;
-                ProcessResult::Skipped
+        let result = self.crawl_record(input, crawler).await;
+        if let Ok(work) = &result {
+            if mark_liked {
+                self.interaction_repo
+                    .mark_liked(&self.db, user_id, &work.id)
+                    .await?;
             }
-            Ok(None) => match crawler.crawl_recorder_with_imgs(input).await {
-                Ok((recorder, images)) => {
-                    match self
-                        .insert_crawled_record(&recorder.record, &images, &code)
-                        .await
-                    {
-                        Ok((record_id, images_downloaded, is_partial)) => {
-                            if mark_liked {
-                                let _ = self
-                                    .interaction_repo
-                                    .mark_liked(&self.db, user_id, &record_id)
-                                    .await;
-                            }
-                            if mark_viewed {
-                                let _ = self
-                                    .interaction_repo
-                                    .mark_viewed(&self.db, user_id, &record_id)
-                                    .await;
-                            }
-
-                            let status_str = if is_partial { "partial" } else { "success" };
-                            let _ = self
-                                .repo
-                                .create_code_result(
-                                    &self.db,
-                                    task_id,
-                                    &code,
-                                    status_str,
-                                    Some(&record_id),
-                                    images_downloaded,
-                                    None,
-                                )
-                                .await;
-                            self.emit_code_progress_async(
-                                task_id,
-                                user_id,
-                                &code,
-                                status_str,
-                                Some(&record_id),
-                                images_downloaded,
-                            )
-                            .await;
-
-                            if is_partial {
-                                ProcessResult::Partial
-                            } else {
-                                ProcessResult::Success
-                            }
-                        }
-                        Err(e) => {
-                            let _ = self
-                                .repo
-                                .create_code_result(
-                                    &self.db,
-                                    task_id,
-                                    &code,
-                                    "failed",
-                                    None,
-                                    0,
-                                    Some(&e.to_string()),
-                                )
-                                .await;
-                            self.emit_code_progress_async(
-                                task_id, user_id, &code, "failed", None, 0,
-                            )
-                            .await;
-                            ProcessResult::Failed
-                        }
-                    }
-                }
-                Err(e) => {
-                    let _ = self
-                        .repo
-                        .create_code_result(
-                            &self.db,
-                            task_id,
-                            &code,
-                            "failed",
-                            None,
-                            0,
-                            Some(&format!("{e}")),
-                        )
-                        .await;
-                    self.emit_code_progress_async(task_id, user_id, &code, "failed", None, 0)
-                        .await;
-                    ProcessResult::Failed
-                }
-            },
-            Err(e) => {
-                let _ = self
-                    .repo
-                    .create_code_result(
-                        &self.db,
-                        task_id,
-                        &code,
-                        "failed",
-                        None,
-                        0,
-                        Some(&format!("DB error: {e}")),
-                    )
-                    .await;
-                self.emit_code_progress_async(task_id, user_id, &code, "failed", None, 0)
-                    .await;
-                ProcessResult::Failed
+            if mark_viewed {
+                self.interaction_repo
+                    .mark_viewed(&self.db, user_id, &work.id)
+                    .await?;
             }
         }
+        self.record_work_result(task_id, user_id, &code, result)
+            .await
     }
 
-    /// Map a luneth `RecordEntry` to `CreateRecordDto` and insert via record repo
-    #[expect(
-        clippy::let_underscore_must_use,
-        clippy::let_underscore_untyped,
-        clippy::too_many_lines
-    )]
+    pub(super) async fn process_update_code(
+        &self,
+        task_id: i64,
+        user_id: &str,
+        id: &str,
+        update_images: bool,
+        media_only: bool,
+        crawler: &dyn CrawlerTrait,
+    ) -> Result<Option<ProcessResult>, DbErr> {
+        let result = self
+            .update_record(id, update_images, media_only, crawler)
+            .await;
+        self.record_work_result(task_id, user_id, id, result).await
+    }
+
+    async fn update_record(
+        &self,
+        id: &str,
+        update_images: bool,
+        media_only: bool,
+        crawler: &dyn CrawlerTrait,
+    ) -> Result<RecordWork, RecordWorkError> {
+        if self
+            .record_repo
+            .find_by_id(&self.db, id.to_owned())
+            .await?
+            .is_none()
+        {
+            return Err(AppError::NotFound("Record no longer exists".to_owned()).into());
+        }
+        let input = CrawlInput::Code(id.to_owned());
+        if media_only {
+            return self
+                .repair_existing_record(id.to_owned(), input, true, crawler)
+                .await;
+        }
+        let recorder = crawler.crawl_recorder(input).await?;
+        if !id.eq_ignore_ascii_case(&recorder.record.id) {
+            return Err(AppError::ValidationError(
+                "Unexpected record identifier in metadata".to_owned(),
+            )
+            .into());
+        }
+        let links = record_links(&recorder.record);
+        let txn = self.db.begin().await?;
+        let changed = !links.is_empty()
+            && self
+                .record_repo
+                .update_record_links(&txn, id.to_owned(), links)
+                .await?
+                > 0;
+        let sources = if update_images {
+            let mut sources = validated_sources(id, &recorder, crawler)?;
+            if let Some(previous) = load_sources(&txn, id).await? {
+                let names = sources
+                    .iter()
+                    .map(|source| source.name.clone())
+                    .collect::<std::collections::HashSet<_>>();
+                sources.extend(
+                    previous
+                        .into_iter()
+                        .filter(|source| !names.contains(&source.name)),
+                );
+            }
+            store_sources(&txn, id, &sources).await?;
+            Some(sources)
+        } else {
+            None
+        };
+        txn.commit().await?;
+        let media = match sources {
+            Some(sources) => self.repair_record_media(id, &sources, crawler).await?,
+            None => ImageRepair::default(),
+        };
+        Ok(RecordWork {
+            id: id.to_owned(),
+            changed,
+            media,
+        })
+    }
+
+    /// Commit metadata, nested entities, search events and the expected media in one transaction.
     pub(super) async fn insert_crawled_record(
         &self,
         entry: &RecordEntry,
-        images: &[ImageData],
-        _code: &str,
-    ) -> Result<(String, i32, bool), AppError> {
-        let links: Vec<CreateLinkDto> = entry
-            .share_magnet_links
-            .iter()
-            .filter(|ml| !ml.link.trim().is_empty())
-            .map(|ml| CreateLinkDto {
-                name: if ml.name.is_empty() {
-                    "None".to_owned()
-                } else {
-                    ml.name.clone()
-                },
-                size: ml.size.parse().ok(),
-                date: ml.date.parse().ok(),
-                link: ml.link.clone(),
-                star: Some(ml.star),
-            })
-            .collect();
-
+        sources: &[RecordImageSource],
+    ) -> Result<String, AppError> {
+        let links = record_links(entry);
         let has_links = !links.is_empty();
 
         let director = entry
@@ -283,185 +387,40 @@ impl CrawlService {
             modified_by: "crawl".to_owned(),
         };
 
-        let txn = self.db.begin().await.map_err(AppError::DatabaseError)?;
-
-        let (id, nested) = match self.record_repo.create(&txn, create_dto).await {
-            Ok(result) => result,
-            Err(e) => {
-                let _ = txn.rollback().await;
-                return Err(AppError::DatabaseError(e));
-            }
-        };
-
+        let txn = self.db.begin().await?;
+        let (id, nested) = self.record_repo.create(&txn, create_dto).await?;
+        store_sources(&txn, &id, sources).await?;
         if self.config.search_backend.indexing_enabled() {
-            if let Err(e) = self.insert_nested_outbox_events(&txn, &nested).await {
-                let _ = txn.rollback().await;
-                return Err(e);
-            }
-
+            self.insert_nested_outbox_events(&txn, &nested).await?;
             let version = Utc::now()
                 .timestamp_nanos_opt()
                 .unwrap_or_else(|| Utc::now().timestamp_millis() * 1_000_000);
-            if let Err(e) =
-                OutboxRepo::insert_event(&txn, "record", &id, "upsert", version, None, None).await
-            {
-                let _ = txn.rollback().await;
-                return Err(AppError::DatabaseError(e));
-            }
-            if let Err(e) = TombstoneRepo::upsert_version(&txn, "record", &id, version).await {
-                let _ = txn.rollback().await;
-                return Err(AppError::DatabaseError(e));
-            }
+            OutboxRepo::insert_event(&txn, "record", &id, "upsert", version, None, None).await?;
+            TombstoneRepo::upsert_version(&txn, "record", &id, version).await?;
         }
-
-        txn.commit().await.map_err(AppError::DatabaseError)?;
-
-        // Save images
-        let images_downloaded = self.save_images(&id, images).await;
-        let expected_images = images.len() as i32;
-        let is_partial = images_downloaded < expected_images;
-
-        // Update local_img_count via direct SeaORM
-        if images_downloaded > 0 {
-            let _ = Self::update_local_img_count_direct(&self.db, &id, images_downloaded).await;
-        }
-
-        Ok((id, images_downloaded, is_partial))
+        txn.commit().await?;
+        Ok(id)
     }
 
-    /// Delegate link update to the Luna `RecordRepository`.
-    /// Returns true if any links were changed (inserted or backfilled).
-    pub(super) async fn update_record_links_via_repo(
+    pub(super) async fn save_idol_image(
         &self,
-        record_id: &str,
-        new_links: &[CreateLinkDto],
-    ) -> Result<bool, AppError> {
-        if new_links.is_empty() {
-            return Ok(false);
-        }
-        let txn = self.db.begin().await.map_err(AppError::DatabaseError)?;
-        let changed = match self
-            .record_repo
-            .update_record_links(&txn, record_id.to_owned(), new_links.to_vec())
+        idol_name: &str,
+        image: ImageData,
+    ) -> Result<usize, AppError> {
+        use crate::domains::luna::dto::{ImageData as UploadImage, MediaType, UploadImageDto};
+        self.file_service
+            .upload_images(
+                MediaType::IdolImage,
+                UploadImageDto {
+                    id: idol_name.to_owned(),
+                    files: vec![UploadImage {
+                        name: idol_name.to_owned(),
+                        mime: image.mime,
+                        bytes: image.bytes,
+                    }],
+                },
+            )
             .await
-        {
-            Ok(c) => c,
-            Err(e) => {
-                txn.rollback().await.ok();
-                return Err(AppError::DatabaseError(e));
-            }
-        };
-        txn.commit().await.map_err(AppError::DatabaseError)?;
-        Ok(changed > 0)
-    }
-
-    pub(super) async fn save_images(&self, record_id: &str, images: &[ImageData]) -> i32 {
-        let dir = std::path::Path::new(&self.config.assets_private_path)
-            .join("images")
-            .join("record")
-            .join(record_id);
-
-        if let Err(e) = std::fs::create_dir_all(&dir) {
-            tracing::error!("Failed to create image dir for {record_id}: {e}");
-            return 0;
-        }
-
-        let mut count = 0i32;
-        for img in images {
-            let ext = match img.mime.as_str() {
-                "image/jpeg" => "jpg",
-                "image/png" => "png",
-                "image/gif" => "gif",
-                "image/webp" => "webp",
-                "image/bmp" => "bmp",
-                "image/svg+xml" => "svg",
-                _ => "bin",
-            };
-            let path = dir.join(format!("{}.{}", img.name, ext));
-            match std::fs::write(&path, &img.bytes) {
-                Ok(_) => count += 1,
-                Err(e) => {
-                    tracing::warn!("Failed to save image for record {record_id}: {e}");
-                }
-            }
-        }
-        count
-    }
-
-    pub(super) fn save_idol_image(&self, idol_name: &str, image: &ImageData) -> i32 {
-        let ext = match image.mime.as_str() {
-            "image/jpeg" => "jpg",
-            "image/png" => "png",
-            "image/gif" => "gif",
-            "image/webp" => "webp",
-            "image/bmp" => "bmp",
-            "image/svg+xml" => "svg",
-            other => {
-                tracing::warn!(
-                    "Rejecting non-image data for idol {idol_name}: mime={other}, size={}",
-                    image.bytes.len()
-                );
-                return 0;
-            }
-        };
-
-        let dir = std::path::Path::new(&self.config.assets_private_path)
-            .join("images")
-            .join("idol")
-            .join(idol_name);
-
-        if let Err(e) = std::fs::create_dir_all(&dir) {
-            tracing::error!("Failed to create image dir for idol {idol_name}: {e}");
-            return 0;
-        }
-
-        let path = dir.join(format!("{}.{}", image.name, ext));
-        match std::fs::write(&path, &image.bytes) {
-            Ok(_) => 1,
-            Err(e) => {
-                tracing::warn!("Failed to save image for idol {idol_name}: {e}");
-                0
-            }
-        }
-    }
-
-    pub(super) async fn update_images_if_needed(
-        &self,
-        record_id: &str,
-        current_local_count: i32,
-        remote_images: &[ImageData],
-    ) -> i32 {
-        let remote_count = remote_images.len() as i32;
-
-        let main_image_exists = std::path::Path::new(&self.config.assets_private_path)
-            .join("images")
-            .join("record")
-            .join(record_id)
-            .join(format!("{record_id}.jpg"))
-            .exists();
-
-        if remote_count <= current_local_count && main_image_exists {
-            return 0;
-        }
-
-        tracing::info!(
-            "Updating images for {record_id}: local={current_local_count}, remote={remote_count}, main_image_exists={main_image_exists}"
-        );
-
-        let new_count = self.save_images(record_id, remote_images).await;
-
-        if new_count > 0 {
-            if let Err(e) =
-                Self::update_local_img_count_direct(&self.db, record_id, new_count).await
-            {
-                tracing::warn!(
-                    "failed to update local img count for record {}: {e}",
-                    record_id
-                );
-            }
-        }
-
-        new_count.saturating_sub(current_local_count)
     }
 
     pub(super) async fn insert_nested_outbox_events(
@@ -518,43 +477,14 @@ impl CrawlService {
         Ok(())
     }
 
-    pub(super) async fn count_successful_pages(&self, task_id: i64) -> i64 {
-        self.repo
-            .list_page_results(&self.db, task_id)
-            .await
-            .map(|pages| {
-                pages
-                    .iter()
-                    .filter(|p| p.status == PageResultStatus::Success)
-                    .count() as i64
-            })
-            .unwrap_or(0)
-    }
-
-    #[expect(clippy::let_underscore_must_use, clippy::let_underscore_untyped)]
-    pub(super) async fn emit_stats_async(
-        &self,
-        task_id: i64,
-        user_id: &str,
-        success: i32,
-        fail: i32,
-        skip: i32,
-        total: i32,
-    ) {
-        let _ = self
-            .repo
-            .update_task_counts(&self.db, task_id, success, fail, skip, total)
-            .await;
-
-        let mgr = self.task_manager.lock().await;
-        mgr.emit_event(SseEvent::Stats {
-            task_id,
-            user_id: user_id.to_owned(),
-            success_count: success,
-            fail_count: fail,
-            skip_count: skip,
-            total,
-        });
+    pub(super) async fn emit_stats_async(&self, task_id: i64) -> Result<(), sea_orm::DbErr> {
+        if let Some(task) = self.repo.get_task_by_id(&self.db, task_id).await? {
+            self.task_manager
+                .lock()
+                .await
+                .emit_event(SseEvent::snapshot(&task, 0));
+        }
+        Ok(())
     }
 
     pub(super) async fn emit_code_progress_async(
@@ -577,11 +507,7 @@ impl CrawlService {
         });
     }
 
-    #[expect(
-        clippy::let_underscore_must_use,
-        clippy::let_underscore_untyped,
-        clippy::too_many_arguments
-    )]
+    #[expect(clippy::too_many_arguments)]
     pub(super) async fn persist_code_result_and_emit_progress(
         &self,
         task_id: i64,
@@ -591,9 +517,8 @@ impl CrawlService {
         record_id: Option<&str>,
         images_downloaded: i32,
         error_message: Option<&str>,
-    ) {
-        let _ = self
-            .repo
+    ) -> Result<(), sea_orm::DbErr> {
+        self.repo
             .create_code_result(
                 &self.db,
                 task_id,
@@ -603,35 +528,11 @@ impl CrawlService {
                 images_downloaded,
                 error_message,
             )
-            .await;
+            .await?;
 
         self.emit_code_progress_async(task_id, user_id, code, status, record_id, images_downloaded)
             .await;
-    }
-
-    pub(super) async fn emit_failed_terminal_async(
-        &self,
-        task_id: i64,
-        user_id: &str,
-        total: i32,
-        success: i32,
-        failed: i32,
-        skipped: i32,
-    ) {
-        let pages_crawled = self.count_successful_pages(task_id).await;
-        let mgr = self.task_manager.lock().await;
-        mgr.emit_event(SseEvent::TaskCompleted {
-            task_id,
-            user_id: user_id.to_owned(),
-            status: TaskStatus::Failed.as_str().to_owned(),
-            summary: TaskSummary {
-                total,
-                success,
-                failed,
-                skipped,
-                pages_crawled,
-            },
-        });
+        Ok(())
     }
 
     pub(super) async fn update_local_img_count_direct(
@@ -639,17 +540,12 @@ impl CrawlService {
         record_id: &str,
         count: i32,
     ) -> Result<(), AppError> {
-        let result = record::Entity::find_by_id(record_id)
-            .one(db)
-            .await
-            .map_err(AppError::DatabaseError)?;
-
-        if let Some(model) = result {
-            let mut active: record::ActiveModel = model.into();
-            active.local_img_count = Set(count);
-            active.update(db).await.map_err(AppError::DatabaseError)?;
-        }
-
+        record::Entity::update_many()
+            .col_expr(record::Column::LocalImgCount, Expr::value(count))
+            .filter(record::Column::Id.eq(record_id))
+            .filter(record::Column::LocalImgCount.ne(count))
+            .exec(db)
+            .await?;
         Ok(())
     }
 }

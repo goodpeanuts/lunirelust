@@ -105,6 +105,8 @@ impl EntityAutoCrawlType {
 pub enum TaskStatus {
     Queued,
     Running,
+    Cancelling,
+    Interrupted,
     Completed,
     Failed,
     Cancelled,
@@ -115,6 +117,8 @@ impl TaskStatus {
         match self {
             Self::Queued => "queued",
             Self::Running => "running",
+            Self::Cancelling => "cancelling",
+            Self::Interrupted => "interrupted",
             Self::Completed => "completed",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
@@ -125,6 +129,8 @@ impl TaskStatus {
         match s {
             "queued" => Some(Self::Queued),
             "running" => Some(Self::Running),
+            "cancelling" => Some(Self::Cancelling),
+            "interrupted" => Some(Self::Interrupted),
             "completed" => Some(Self::Completed),
             "failed" => Some(Self::Failed),
             "cancelled" => Some(Self::Cancelled),
@@ -133,7 +139,10 @@ impl TaskStatus {
     }
 
     pub fn is_terminal(&self) -> bool {
-        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+        matches!(
+            self,
+            Self::Completed | Self::Failed | Self::Interrupted | Self::Cancelled
+        )
     }
 }
 
@@ -173,6 +182,7 @@ pub enum PageResultStatus {
     Processing,
     Success,
     Failed,
+    End,
 }
 
 impl PageResultStatus {
@@ -180,6 +190,7 @@ impl PageResultStatus {
         match self {
             Self::Processing => "processing",
             Self::Success => "success",
+            Self::End => "end",
             Self::Failed => "failed",
         }
     }
@@ -188,6 +199,7 @@ impl PageResultStatus {
         match s {
             "processing" => Some(Self::Processing),
             "success" => Some(Self::Success),
+            "end" => Some(Self::End),
             "failed" => Some(Self::Failed),
             _ => None,
         }
@@ -206,12 +218,24 @@ pub struct CrawlTask {
     pub max_pages: Option<i32>,
     pub total_codes: i32,
     pub success_count: i32,
+    pub partial_count: i32,
+    pub revision: i64,
+    pub retry_of: Option<i64>,
     pub fail_count: i32,
     pub skip_count: i32,
     pub error_message: Option<String>,
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub completed_at: Option<DateTime<Utc>>,
+}
+
+impl CrawlTask {
+    pub fn can_retry(&self) -> bool {
+        self.input_payload.is_some()
+            && (matches!(self.status, TaskStatus::Failed | TaskStatus::Interrupted)
+                || (self.status == TaskStatus::Completed
+                    && (self.fail_count > 0 || self.partial_count > 0)))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -280,6 +304,8 @@ pub struct UpdateTaskInput {
     pub base_url: String,
     #[serde(default)]
     pub update_images: bool,
+    #[serde(default)]
+    pub media_only: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -336,6 +362,8 @@ impl EntityAutoCrawlScope {
 /// and restart-recovery can locate the entity and decide the round effect.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EntityAutoCrawlTaskInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_codes: Option<Vec<String>>,
     pub entity_type: EntityAutoCrawlType,
     pub entity_id: i64,
     pub entity_name: String,
